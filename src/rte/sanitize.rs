@@ -297,7 +297,8 @@ pub fn safe_style(v: &str, inline: bool) -> String {
             let url = url.trim();
             let url = url.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
                 .or_else(|| url.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(url);
-            if super::html::cid_url(url).is_some() { keep.push((*x).to_string()); }
+            if super::html::cid_url(url).is_some()
+                && !url.contains(['\\', '\'', '"', '(', ')', '<', '>']) { keep.push((*x).to_string()); }
         } else if property_ok(&prop) && style_value_ok(&prop, val.trim(), inline) {
             keep.push((*x).to_string());
         }
@@ -318,7 +319,7 @@ fn safe_url(v: &str, tag: &str, draft: bool) -> bool {
     let l: String = v.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     match tag {
         "a" => l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") || l.starts_with('#'),
-        _ => l.starts_with("cid:") || (l.starts_with("data:image/") && !l.starts_with("data:image/svg")),
+        _ => super::html::cid_url(v).is_some() || (l.starts_with("data:image/") && !l.starts_with("data:image/svg")),
     }
 }
 

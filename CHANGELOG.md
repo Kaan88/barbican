@@ -15,6 +15,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Preserve inline pictures and quote structure through opt-in plain-body edits, and retain the original composer’s output when joining signed lines.
 - Keep opt-in cut and pasted images, quoted image attachments, and the last blank quote line in outgoing replies. Preserve signature formatting across quote Undo and honor repeated removal of linked files.
 - Keep removed files out of the opt-in composer after Redo, retain quoted images with mixed-case CID schemes or punctuated IDs, and preserve missing-file warnings during parked uploads and blank quote lines across draft reopen.
+- Keep explicit file removals across body Undo and Redo. Match decoded content IDs through recovery and sending, keep separately named forwarded attachments, and preserve significant whitespace when rich drafts reopen.
 
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 

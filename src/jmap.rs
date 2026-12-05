@@ -2027,7 +2027,7 @@ impl Client {
         let parts = saved.first().and_then(|m| m["attachments"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
         for (cid, image) in &mut outgoing.inline {
             if let Some(blob) = parts.iter().find_map(|part| {
-                let stored_cid = part["cid"].as_str()?.trim_matches(['<', '>']);
+                let stored_cid = crate::rte::html::content_id(part["cid"].as_str()?);
                 let stored_blob = part["blobId"].as_str().filter(|blob| !blob.is_empty())?;
                 (stored_cid == cid && part["type"].as_str() == Some(image.mime.as_str())
                     && (image.size == 0 || part["size"].as_u64() == Some(image.size as u64))).then_some(stored_blob)
@@ -3199,7 +3199,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     let body = if let Some(html) = &o.html {
         values["h"] = json!({"value": html});
         let html_part = json!({"partId": "h", "type": "text/html"});
-        let refs = crate::rte::html::compose_cid_references(html);
+        let refs = crate::rte::html::cid_references(html);
         let used: Vec<&(String, Attachment)> = o.inline.iter().filter(|(cid, _)| refs.contains(cid)).collect();
         let html_part = if used.is_empty() { html_part } else {
             let mut parts = vec![html_part];

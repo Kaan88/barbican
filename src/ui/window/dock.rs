@@ -789,7 +789,7 @@ impl Shell {
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
             comp.recovered_read_receipt = e.read_receipt;
-            comp.recovered_html = e.html.is_some() && (!compose::rich_editor_enabled() || complete);
+            comp.recovered_html = out.html.is_some();
             comp.recovered_keywords.clone_from(&e.keywords);
             comp.classification = e.classification;
             comp.from_index = e.from_index;
@@ -1059,6 +1059,9 @@ mod tests {
         assert!(comp.body_menu_action(MenuAction::Undo));
         comp.body_dirty = true;
         comp.sync_body();
+        assert!(compose::attachment_rows().is_empty());
+        compose::add_attachments(vec![jmap::Attachment { blob_id: "inline-plan".into(),
+            name: "Plan.pdf".into(), mime: "application/pdf".into(), size: 5 }]);
         assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
         comp.missing_files = vec![("Plan.pdf".into(), 5)];
         let form = comp.saved_form();

@@ -80,6 +80,9 @@ fn recovery_composer(saved: &jmap::Outgoing) -> (Composer, Value) {
 fn flag_off_matches_dfca648_outgoing() {
     use compose::ComposeKind::{Forward, New, Reply};
     assert_ne!(std::env::var("MDMAIL_RICH_COMPOSE").as_deref(), Ok("1"));
+    // Tests that install the live settings singleton can otherwise redirect
+    // set_pref away from this corpus's private settings cache.
+    let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let _prefs = crate::settings::CacheScope::new();
     crate::settings::set_pref("signatureSeparatorEnabled", json!(false));
     crate::settings::set_pref("signaturePosition", json!("below_quote"));

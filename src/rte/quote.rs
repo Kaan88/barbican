@@ -205,6 +205,22 @@ pub(crate) fn unformatted_reply_prefix(doc: &Doc) -> Option<usize> {
     (!own.iter().any(|b| b.has_formatting() || b.signature)).then(|| blocks_text(own).len())
 }
 
+/// A burst before a large quote can wait for autosave if the quoted island and
+/// formatting boundaries are untouched.
+pub(crate) fn can_defer_reply_edit(doc: &Doc, old: &str, new: &str) -> bool {
+    if let Some(prefix) = unformatted_reply_prefix(doc) {
+        return old.get(prefix..).is_some_and(|tail| new.ends_with(tail));
+    }
+    let Some((lead, _)) = quote_blocks(&doc.blocks) else { return false; };
+    let [block] = &doc.blocks[..lead] else { return false; };
+    let [run] = block.runs.as_slice() else { return false; };
+    if block.signature || !matches!(block.kind, Kind::Para | Kind::Heading(_))
+        || run.marks.link.is_some() || run.text.contains('\n') { return false; }
+    let Some(tail) = old.strip_prefix(&run.text) else { return false; };
+    let Some(prefix) = new.strip_suffix(tail) else { return false; };
+    !prefix.is_empty() && !prefix.contains('\n')
+}
+
 /// Byte ranges of visible blocks on either side of the quote, in the same projection as lift.
 pub(super) fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
     if !crate::compose::rich_editor_enabled() { return legacy_visible_blocks(doc, text); }
@@ -364,6 +380,13 @@ impl QuoteView {
             }
         }
         (text, quote)
+    }
+
+    pub(crate) fn normalized_prefix(&self, body: &str) -> bool {
+        if !self.open || !self.origin.cite { return false; }
+        let (_, section, _) = self.parts(body);
+        let canonical = expected(&self.origin);
+        section != canonical && comparable_quote_lines(section).eq(comparable_quote_lines(&canonical))
     }
 
     /// The tail offset comes from the quote's own projection, including its gap,
@@ -584,7 +607,9 @@ impl QuoteView {
         let mut v: Vec<Block> = lines[..i].iter().map(|l| Block::para(l)).collect();
         let q: Vec<String> = lines[i..j].iter().map(|l| strip_level(l).to_string()).collect();
         let qtext = q.join("\n");
-        let (qhtml, qtext) = if qtext.trim_end() == o.text.trim_end() || (qtext.trim().is_empty() && o.text.trim().is_empty()) {
+        let unchanged = if crate::compose::rich_editor_enabled() { qtext == o.text }
+            else { qtext.trim_end() == o.text.trim_end() || (qtext.trim().is_empty() && o.text.trim().is_empty()) };
+        let (qhtml, qtext) = if unchanged {
             (o.html.clone(), o.text.clone())
         } else {
             (quote_html(&q), qtext)

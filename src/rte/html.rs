@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 enum Tok {
-    Open { name: String, attrs: Vec<(String, String)>, self_close: bool },
+    Open { name: String, attrs: Vec<(String, String)>, self_close: bool, span: std::ops::Range<usize> },
     Close(String),
     Text(String),
 }
@@ -56,6 +56,7 @@ fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
         #[cfg(test)]
         super::work::step();
         if b[i] == b'<' {
+            let start = i;
             if h[i..].starts_with("<!--") {
                 i = h[i..].find("-->").map(|e| i + e + 3).unwrap_or(b.len());
                 continue;
@@ -101,7 +102,7 @@ fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
                 }
                 if !preserve_raw_tags { continue; }
             }
-            out.push(Tok::Open { name, attrs, self_close });
+            out.push(Tok::Open { name, attrs, self_close, span: start..(j + 1).min(h.len()) });
         } else {
             let next = h[i..].find('<').map(|e| i + e).unwrap_or(b.len());
             out.push(Tok::Text(decode_entities(&h[i..next])));
@@ -239,6 +240,8 @@ struct Builder {
     next_table: u32,
     heading: Option<u8>,
     pending_space: bool,
+    verbatim_spans: Vec<bool>,
+    keep_trailing_space: bool,
 }
 
 impl Builder {
@@ -268,13 +271,16 @@ impl Builder {
         if let Some(mut b) = self.cur.take() {
             // trailing <br> placeholder and trailing whitespace
             if let Some(r) = b.runs.last_mut() {
-                if b.kind != Kind::Code { let t = r.text.trim_end_matches([' ', '\t']).to_string(); r.text = t; }
+                if b.kind != Kind::Code && !self.keep_trailing_space {
+                    r.text.truncate(r.text.trim_end_matches([' ', '\t']).len());
+                }
                 if r.text.ends_with('\n') { r.text.pop(); }
             }
             b.normalize();
             self.blocks.push(b);
         }
         self.pending_space = false;
+        self.keep_trailing_space = false;
     }
 
     /// Start a block-level element: inside table cells this is just a line break.
@@ -298,7 +304,8 @@ impl Builder {
     }
 
     fn text(&mut self, t: &str) {
-        if self.pre > 0 {
+        if self.pre > 0 || self.verbatim_spans.iter().any(|preserve| *preserve) {
+            self.keep_trailing_space = true;
             let m = self.marks();
             let b = self.ensure();
             let l = b.len();
@@ -317,6 +324,7 @@ impl Builder {
             prev_space = false;
         }
         if s.is_empty() { return; }
+        self.keep_trailing_space = false;
         let m = self.marks();
         let b = self.ensure();
         let l = b.len();
@@ -402,8 +410,7 @@ fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
         height: attr(attrs, "height").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(0),
         ..Default::default()
     };
-    img.cid = if crate::compose::rich_editor_enabled() { image_source_cid(&src) }
-        else { src.strip_prefix("cid:") }.map(str::to_owned);
+    img.cid = cid_url(&src).map(std::borrow::Cow::into_owned);
     if let Some(data) = src.strip_prefix("data:") {
         if let Some((meta, b64)) = data.split_once(',') {
             if meta.ends_with(";base64") {
@@ -428,11 +435,13 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
         table_depth: 0, next_table: 0, heading: None, pending_space: false,
+        verbatim_spans: Vec::new(), keep_trailing_space: false,
     };
+    let mut para_start = None;
     for t in tokenize(html) {
         match t {
             Tok::Text(s) => b.text(&s),
-            Tok::Open { name, attrs, self_close } => {
+            Tok::Open { name, attrs, self_close, .. } => {
                 let n = name.as_str();
                 // block alignment
                 let align = style_prop(&attrs, "text-align").or_else(|| attr(&attrs, "align").map(String::from)).map(|a| match a.to_ascii_lowercase().as_str() {
@@ -448,6 +457,7 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                     }
                     "p" | "div" | "section" | "article" | "header" | "footer" | "center" | "address" | "main" | "aside" | "nav" | "figure" | "dd" | "dt" | "dl" => {
                         b.block_break();
+                        if rich && n == "p" { para_start = Some(b.blocks.len()); }
                         let a = if n == "center" { Some(Align::Center) } else { align };
                         if !self_close { b.aligns.push((n.to_string(), a.unwrap_or(b.align()))); }
                         if let Some(c) = &mut b.cur { if let Some(a) = a { c.align = a; } }
@@ -536,6 +546,9 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                         inline_style(m, &attrs);
                     }),
                     "span" | "sub" | "sup" | "small" | "big" | "abbr" | "label" | "o:p" => {
+                        if rich && n == "span" && !self_close {
+                            b.verbatim_spans.push(attr(&attrs, "style") == Some("white-space:pre-wrap"));
+                        }
                         if !self_close { b.push_marks(n, |m| { if n == "small" { m.size = Some(12); } inline_style(m, &attrs) }); }
                     }
                     _ => {}
@@ -543,13 +556,15 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
             }
             Tok::Close(name) => {
                 let n = name.as_str();
+                if n == "span" { b.verbatim_spans.pop(); }
                 match n {
                     "p" | "div" | "section" | "article" | "header" | "footer" | "center" | "address" | "main" | "aside" | "nav" | "figure" | "dd" | "dt" | "dl" => {
+                        let para_had_atomic_content = n == "p" && para_start.take().is_some_and(|start| b.blocks.len() > start);
                         if b.in_cell() {
                             b.block_break();
                         } else if b.cur.as_ref().is_some_and(|c| c.kind.is_list()) {
                             // </p> inside <li>: keep the item open
-                        } else if b.cur.is_none() && matches!(n, "p") {
+                        } else if b.cur.is_none() && n == "p" && !para_had_atomic_content {
                             // empty <p></p> still makes a line
                             let mut e = Block::new(b.kind());
                             e.align = b.align();
@@ -657,12 +672,23 @@ const LINK_COLOR: &str = "#2563eb";
 const CODE_STYLE: &str = "font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%";
 
 pub fn runs_html(runs: &[Run], in_code: bool) -> String {
+    runs_html_with_whitespace(runs, in_code, true)
+}
+
+fn runs_html_with_whitespace(runs: &[Run], in_code: bool, exact_whitespace: bool) -> String {
     let mut h = String::new();
     let mut prev_space = true;
     let rich = crate::compose::rich_editor_enabled();
     for r in runs {
         let m = &r.marks;
-        let mut t = if in_code {
+        let significant_space = rich && exact_whitespace && !in_code
+            && (r.text.ends_with(' ') || r.text.contains(['\t', '\u{a0}']));
+        let mut t = if significant_space {
+            prev_space = r.text.ends_with(' ');
+            let escaped = r.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+                .replace('\t', "&#9;").replace('\u{a0}', "&nbsp;").replace('\n', "<br>");
+            format!("<span style=\"white-space:pre-wrap\">{escaped}</span>")
+        } else if in_code {
             r.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
         } else { esc_run(&r.text, &mut prev_space) };
         if m.code && !in_code { t = format!("<code style=\"{CODE_STYLE}\">{t}</code>"); }
@@ -689,8 +715,8 @@ fn align_style(a: Align) -> String {
 }
 
 /// The importer removes one trailing break as the HTML block's placeholder.
-fn block_html(block: &Block, empty_break: bool) -> String {
-    let mut inner = runs_html(&block.runs, false);
+fn block_html(block: &Block, empty_break: bool, exact_whitespace: bool) -> String {
+    let mut inner = runs_html_with_whitespace(&block.runs, false, exact_whitespace);
     if (empty_break && inner.is_empty()) || block.runs.last().is_some_and(|run| run.text.ends_with('\n')) {
         inner.push_str("<br>");
     }
@@ -698,14 +724,27 @@ fn block_html(block: &Block, empty_break: bool) -> String {
 }
 
 pub fn image_src(img: &ImageData) -> String {
-    if let Some(c) = &img.cid { return format!("cid:{c}"); }
-    img.src.clone()
+    let Some(id) = &img.cid else { return img.src.clone(); };
+    let mut url = String::from("cid:");
+    for c in id.chars() {
+        if c.is_ascii() && (c.is_ascii_whitespace() || matches!(c, '%' | '/' | '?' | '#' | '<' | '>' | '"')) {
+            use std::fmt::Write;
+            let _ = write!(url, "%{:02X}", c as u8);
+        } else {
+            url.push(c);
+        }
+    }
+    url
 }
 
 const BODY_WRAPPER: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
 
 /// Export the document as an email-safe HTML body (all styles inline).
 pub fn export(doc: &Doc) -> String {
+    export_with_whitespace(doc, true)
+}
+
+fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
     let bl = &doc.blocks;
     let rich = crate::compose::rich_editor_enabled();
     let mut h = String::from(BODY_WRAPPER);
@@ -721,7 +760,7 @@ pub fn export(doc: &Doc) -> String {
                 i += 2;
             }
             Kind::Para => {
-                let inner = if rich { block_html(b, true) } else {
+                let inner = if rich { block_html(b, true, exact_whitespace) } else {
                     let inner = runs_html(&b.runs, false);
                     if inner.is_empty() || b.text().ends_with('\n') { format!("{inner}<br>") } else { inner }
                 };
@@ -730,13 +769,13 @@ pub fn export(doc: &Doc) -> String {
             }
             Kind::Heading(l) => {
                 let (size, weight) = match l { 1 => (24, 700), 2 => (20, 600), _ => (17, 600) };
-                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", if rich { block_html(b, true) } else { runs_html(&b.runs, false) }));
+                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", if rich { block_html(b, true, exact_whitespace) } else { runs_html(&b.runs, false) }));
                 i += 1;
             }
             Kind::Quote => {
                 h.push_str("<blockquote style=\"margin:8px 0;padding:0 0 0 16px;border-left:3px solid #d4d4d8;color:#52525b\">");
                 while i < bl.len() && bl[i].kind == Kind::Quote {
-                    let inner = if rich { block_html(&bl[i], true) } else {
+                    let inner = if rich { block_html(&bl[i], true, exact_whitespace) } else {
                         let inner = runs_html(&bl[i].runs, false);
                         if inner.is_empty() { "<br>".into() } else { inner }
                     };
@@ -780,7 +819,7 @@ pub fn export(doc: &Doc) -> String {
                         stack.push(k);
                     }
                     let al = align_style(it.align);
-                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", if rich { block_html(it, false) } else { runs_html(&it.runs, false) }));
+                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", if rich { block_html(it, false, exact_whitespace) } else { runs_html(&it.runs, false) }));
                     i += 1;
                 }
                 while let Some(k) = stack.pop() { h.push_str(if k == Kind::Ordered { "</li></ol>" } else { "</li></ul>" }); }
@@ -828,6 +867,29 @@ pub fn export(doc: &Doc) -> String {
     }
     h.push_str("</div>");
     h
+}
+
+/// Old composer markup collapsed trailing whitespace in HTML. Its plain MIME
+/// alternative can restore it when the reconstructed document reproduces the
+/// original HTML exactly.
+pub(crate) fn restore_draft_whitespace(source: &str, plain: &str, doc: &Doc) -> Option<Doc> {
+    let source = source.trim();
+    if !source.starts_with(BODY_WRAPPER) || !rich_compose_supported(doc) { return None; }
+    let parts = text_parts(doc);
+    let lines: Vec<_> = plain.split('\n').collect();
+    if lines.len() != parts.len() { return None; }
+    let mut restored = doc.clone();
+    let space = [' ', '\t', '\u{a0}'];
+    for ((index, projected), line) in parts.into_iter().zip(lines) {
+        if projected == line { continue; }
+        let expected = projected.trim_end_matches(space);
+        let actual = line.trim_end_matches(space);
+        if actual != expected || projected != expected { return None; }
+        let block = &mut restored.blocks[index];
+        let last = block.runs.last_mut()?;
+        last.text.push_str(&line[actual.len()..]);
+    }
+    (&restored != doc && export_with_whitespace(&restored, false) == source).then_some(restored)
 }
 
 /// The text/plain alternative.
@@ -887,7 +949,9 @@ fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool)) {
 
 /// Share the projection with the offset mapper so link suffixes and padding after soft
 /// returns are counted as display text, never as bytes in the editor.
-fn block_text(doc: &Doc, index: usize, point: Option<usize>) -> (String, Option<(usize, bool)>) {
+fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl FnMut(std::ops::Range<usize>))
+    -> (String, Option<(usize, bool)>)
+{
     let block = &doc.blocks[index];
     let (first, continuation) = match block.kind {
         Kind::Quote => ("> ".to_owned(), "> ".to_owned()),
@@ -904,6 +968,7 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>) -> (String, Option<
     visit_run_text(&block.runs, |run, link_suffix| {
         for line in run.split_inclusive('\n') {
             let (start, end) = (text.len(), text.len() + line.len());
+            if link_suffix { suffix(start..end); }
             if let Some(at) = point.filter(|p| (start..=end).contains(p)) {
                 if link_suffix && at > start {
                     mapped = Some((raw, true));
@@ -921,9 +986,22 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>) -> (String, Option<
 }
 
 pub(crate) fn projected_offset(doc: &Doc, index: usize, point: usize) -> Option<(usize, bool)> {
-    let (raw, offset) = block_text(doc, index, Some(point));
+    let (raw, offset) = block_text(doc, index, Some(point), |_| {});
     if super::quote::clean(&raw) != raw { return None; }
     offset
+}
+
+pub(crate) fn partial_link_suffix(doc: &Doc, body: &str, edit: std::ops::Range<usize>) -> bool {
+    super::quote::visible_blocks(doc, body).into_iter().any(|(index, block)| {
+        if edit.start < block.start || edit.end > block.end { return false; }
+        let mut inside_suffix = false;
+        block_text(doc, index, None, |suffix| {
+            let (start, end) = (block.start + suffix.start, block.start + suffix.end);
+            inside_suffix |= edit.start >= start && edit.end <= end
+                && (edit.start > start + 1 || edit.end < end);
+        });
+        inside_suffix
+    })
 }
 
 /// Text projected by each editable block or atomic group, indexed into the source document.
@@ -936,7 +1014,7 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
         let b = &bl[i];
         let part = match &b.kind {
             Kind::Para | Kind::Code | Kind::Heading(_) | Kind::Quote | Kind::Bullet | Kind::Ordered =>
-                block_text(doc, i, None).0,
+                block_text(doc, i, None, |_| {}).0,
             Kind::Cell { .. } => {
                 let r = doc.table_range(i).unwrap_or(i..i + 1);
                 let table = doc.table_grid(&r).into_iter().map(|row| {
@@ -1230,7 +1308,7 @@ pub fn plain_image_draft(html: &str) -> bool {
                 value.is_empty() || value == "margin:4px 0;"
                 || (name == "div" && value == "font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5")
             )),
-            "img" => attr(&attrs, "src").is_some_and(|src| src.starts_with("cid:"))
+            "img" => attr(&attrs, "src").and_then(cid_url).is_some()
                 && attrs.iter().all(|(key, value)| match key.as_str() {
                     "src" | "alt" => true,
                     "width" => value.parse::<u32>().is_ok(),
@@ -1246,79 +1324,134 @@ pub fn plain_image_draft(html: &str) -> bool {
     })
 }
 
-fn cid_pattern() -> &'static regex::Regex {
-    static CID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();,]+)"#).unwrap()
-    });
-    &CID
+/// Decode an RFC 2392 URL for matching against a MIME Content-ID.
+/// The scheme is case-insensitive. The ID is compared verbatim after decoding.
+pub fn cid_url(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let (scheme, id) = url.trim().split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("cid") || id.is_empty()
+        || id.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if !id.contains('%') { return Some(Cow::Borrowed(id)); }
+    let mut bytes = id.bytes().peekable();
+    let mut decoded = Vec::with_capacity(id.len());
+    let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let mut lookahead = bytes.clone();
+            if let Some((hi, lo)) = lookahead.next().and_then(hex).zip(lookahead.next().and_then(hex)) {
+                decoded.push(hi * 16 + lo);
+                bytes = lookahead;
+                continue;
+            }
+        }
+        decoded.push(b);
+    }
+    let id = String::from_utf8(decoded).ok()?;
+    (!id.contains(char::is_control)).then_some(Cow::Owned(id))
 }
 
-/// A local MIME reference. The quote sanitizer accepts only IDs that can be
-/// emitted in either an HTML attribute or a quoted CSS URL.
-pub fn cid_url(url: &str) -> Option<&str> {
-    let id = image_source_cid(url)?;
-    id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b)).then_some(id)
+pub(crate) fn content_id(header: &str) -> &str {
+    let header = header.trim();
+    header.strip_prefix('<').and_then(|id| id.strip_suffix('>')).unwrap_or(header)
 }
 
-/// An HTML image source carries the MIME Content-ID verbatim.
-fn image_source_cid(url: &str) -> Option<&str> {
-    let prefix = url.get(..4)?;
-    let id = &url[4..];
-    (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()).then_some(id)
-}
-
-/// Legacy MIME scan used by the default composer, reader and recovery.
-pub fn cid_references(html: &str) -> Vec<String> {
-    let decoded = decode_entities(html);
-    cid_pattern().captures_iter(&decoded).map(|m| m[1].to_string()).collect()
-}
-
-/// Use the same references to collect the original's parts, classify forwarded
-/// attachments, and assemble the outgoing multipart body.
-pub(crate) fn compose_cid_references(html: &str) -> Vec<String> {
-    if crate::compose::rich_editor_enabled() { cid_attribute_references(html) }
-    else { cid_references(html) }
-}
-
-/// MIME URLs in HTML attributes or inline CSS, excluding displayed text.
-pub(crate) fn cid_attribute_references(html: &str) -> Vec<String> {
+/// Inspect CID URLs in attributes and CSS. A replacement rewrites only the
+/// affected tags, so other markup, text, and draft markers stay byte intact.
+fn rewrite_cid_urls(html: &str, mut visit: impl FnMut(&str) -> Option<String>) -> std::borrow::Cow<'_, str> {
     static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(?:^|[\s:,(])url\s*\(\s*("[^"]*"|'[^']*'|[^)\s]+)\s*\)"#).unwrap()
     });
-    let mut ids = Vec::new();
+    let mut output = String::new();
+    let mut written = 0;
     for token in tokenize(html) {
-        let Tok::Open { name: tag, attrs, .. } = token else { continue; };
-        for (name, value) in attrs {
-            match name.as_str() {
-                "src" if tag == "img" => ids.extend(image_source_cid(value.trim()).map(str::to_owned)),
+        let Tok::Open { name, mut attrs, self_close, span } = token else { continue; };
+        let mut changed = false;
+        for (key, value) in &mut attrs {
+            let replacement = match key.as_str() {
                 "src" | "href" | "background" | "poster" | "xlink:href" => {
-                    ids.extend(cid_url(value.trim()).map(str::to_owned));
+                    cid_url(value).and_then(|id| visit(&id))
                 }
                 "style" => {
-                    ids.extend(CSS_URL.captures_iter(&value).filter_map(|m| {
-                        cid_url(m.get(1)?.as_str().trim_matches(['\'', '"']).trim()).map(str::to_owned)
-                    }));
+                    let mut css = String::new();
+                    let mut at = 0;
+                    for matched in CSS_URL.captures_iter(value).filter_map(|m| m.get(1)) {
+                        let argument = matched.as_str();
+                        let url = argument.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+                            .or_else(|| argument.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(argument);
+                        if let Some(replacement) = cid_url(url).and_then(|id| visit(&id)) {
+                            css.push_str(&value[at..matched.start()]);
+                            css.push('"');
+                            css.push_str(&replacement);
+                            css.push('"');
+                            at = matched.end();
+                        }
+                    }
+                    if at == 0 { None } else { css.push_str(&value[at..]); Some(css) }
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                *value = replacement;
+                changed = true;
             }
         }
+        if !changed { continue; }
+        output.push_str(&html[written..span.start]);
+        output.push('<');
+        output.push_str(&name);
+        for (key, value) in attrs {
+            output.push_str(&format!(" {key}=\"{}\"", esc_attr(&value)));
+        }
+        if self_close { output.push('/'); }
+        output.push('>');
+        written = span.end;
     }
+    if written == 0 { return std::borrow::Cow::Borrowed(html); }
+    output.push_str(&html[written..]);
+    std::borrow::Cow::Owned(output)
+}
+
+pub fn cid_references(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    rewrite_cid_urls(html, |cid| { ids.push(cid.to_owned()); None });
     ids
 }
 
 pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
-    cid_pattern().replace_all(html, |m: &regex::Captures<'_>| {
-        if m[1] == *cid { replacement.to_string() } else { m[0].to_string() }
-    }).into_owned()
+    rewrite_cid_urls(html, |id| (id == cid).then(|| replacement.to_owned())).into_owned()
+}
+
+pub(crate) fn remove_cid_uses(doc: &mut Doc, removed: impl Fn(&str) -> bool) {
+    for block in &mut doc.blocks {
+        match &mut block.kind {
+            Kind::Image(image) if image.cid.as_deref().is_some_and(&removed) => {
+                let label = if image.alt.is_empty() { &image.name } else { &image.alt };
+                let signature = block.signature;
+                *block = Block::para(label);
+                block.signature = signature;
+            }
+            Kind::Quoted { html, .. } => {
+                if let std::borrow::Cow::Owned(rewritten) = rewrite_cid_urls(html, |cid| removed(cid).then(String::new)) {
+                    *html = rewritten;
+                }
+            }
+            _ => {}
+        }
+        for run in &mut block.runs {
+            if run.marks.link.as_deref().and_then(cid_url).is_some_and(|id| removed(&id)) {
+                run.marks.link = None;
+            }
+        }
+    }
 }
 
 pub fn image_cids(html: &str) -> Vec<String> {
-    let rich = crate::compose::rich_editor_enabled();
     tokenize(html).into_iter().filter_map(|token| {
         let Tok::Open { name, attrs, .. } = token else { return None };
         if name != "img" { return None; }
-        let src = attr(&attrs, "src")?;
-        if rich { image_source_cid(src.trim()) } else { src.strip_prefix("cid:") }.map(str::to_owned)
+        cid_url(attr(&attrs, "src")?).map(std::borrow::Cow::into_owned)
     }).collect()
 }
 

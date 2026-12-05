@@ -786,7 +786,25 @@ impl Composer {
             if changed { self.sync_rich_preview(); }
             return changed;
         }
+        if text.is_empty() && self.reject_partial_link_deletion(range.clone()) { return false; }
         self.edit_body(|body| body.replace_range(range, text))
+    }
+
+    fn reject_partial_link_deletion(&mut self, range: std::ops::Range<usize>) -> bool {
+        if !compose::rich_editor_enabled() || range.is_empty()
+            || self.rich_body_text.as_deref() != Some(self.body.text()) { return false; }
+        let body = self.body.text();
+        let Some((before, after)) = body.get(..range.start).zip(body.get(range.end..)) else { return false; };
+        let line_before = before.rsplit('\n').next().unwrap_or("");
+        let line_after = after.split('\n').next().unwrap_or("");
+        // The generated address is bounded by angle brackets on the same line.
+        if !line_before.contains('<') && !body[range.clone()].starts_with(" <") { return false; }
+        if !line_after.contains('>') && !body[range.clone()].ends_with('>') { return false; }
+        let projected = self.writing_projection(&crate::rte::doc(), body);
+        if !crate::rte::html::partial_link_suffix(&projected, body, range) { return false; }
+        self.note = "The displayed address belongs to the link. Select the entire link to remove it.".into();
+        self.note_error = true;
+        true
     }
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
@@ -800,6 +818,8 @@ impl Composer {
         if compose::rich_editor_enabled() && matches!(action, MenuAction::Undo | MenuAction::Redo) {
             self.sync_body();
         }
+        if matches!(action, MenuAction::Cut)
+            && self.reject_partial_link_deletion(self.body.selection()) { return false; }
         self.edit_body(|body| body.apply_menu(action))
     }
 
@@ -926,6 +946,30 @@ impl Composer {
                 })
             } else { false };
             if history_key || self.body.menu_open() { self.sync_body(); }
+        }
+        if focused && compose::rich_editor_enabled() && !self.body.menu_open() {
+            use mdshared_ui::{host::Event, keys::{KeyName, text_key}};
+            if let Event::Key(key) = event {
+                if let Some(name) = key.name.clone() {
+                    let (key, mods) = text_key(name, key.mods);
+                    let mut range = self.body.selection();
+                    if matches!(key, KeyName::Backspace | KeyName::Delete) && !mods.alt {
+                        if range.is_empty() && !mods.ctrl {
+                            use unicode_segmentation::UnicodeSegmentation;
+                            let text = self.body.text();
+                            if key == KeyName::Backspace {
+                                range.start = text[..range.start].grapheme_indices(true).next_back()
+                                    .map_or(range.start, |(start, _)| start);
+                            } else {
+                                range.end += text[range.end..].graphemes(true).next().map_or(0, str::len);
+                            }
+                        }
+                        if self.reject_partial_link_deletion(range) {
+                            return mdshared_ui::textarea::Outcome::Taken;
+                        }
+                    }
+                }
+            }
         }
         let outcome = self.body.on_event(cx, area, focused, event);
         if self.body.menu_open() { self.body.end_undo_step(); }
@@ -1083,6 +1127,23 @@ impl Composer {
             let (start, end, after) = quote::edit_region(&old, body);
             let before = crate::rte::doc();
             let projected = self.writing_projection(&before, &old);
+            if start == after && crate::rte::html::partial_link_suffix(&projected, &old, start..end) {
+                // Restore just the derived URL. A grouped native edit can contain
+                // earlier keystrokes, so undoing the entire group would lose them.
+                let undone = self.body.apply_menu(mdshared_ui::textarea::MenuAction::Undo);
+                if self.body.text() != old {
+                    if undone { self.body.apply_menu(mdshared_ui::textarea::MenuAction::Redo); }
+                    self.body.replace_range(start..start, &old[start..end]);
+                }
+                self.take_body_undo_events();
+                self.body_doc_step = self.writing_state();
+                self.rich_body_text = Some(old);
+                self.body_dirty = false;
+                self.track_quote();
+                self.note = "The displayed address belongs to the link. Select the entire link to remove it.".into();
+                self.note_error = true;
+                return;
+            }
             if let Some(doc) = (!invalid_restore).then(|| {
                 crate::rte::replace_projected(&before, &projected, &old, start..end, &body[start..after])
             }).flatten() {
@@ -1132,7 +1193,9 @@ impl Composer {
                 doc = self.rebuild_rich_doc();
                 lost_formatting |= formatted_content_removed(&before, &doc);
             }
-            self.note = if lost_formatting { "Your text was kept. Formatting was removed from the edited part of the draft." }
+            self.note = if self.quote.as_ref().is_some_and(|q| q.normalized_prefix(body)) {
+                    "Formatting was removed from the edited quote prefix."
+                } else if lost_formatting { "Your text was kept. Formatting was removed from the edited part of the draft." }
                 else if invalid_restore { "Your text was kept. The saved formatting snapshot did not match." }
                 else { "Your text was kept while the draft was rebuilt." }.into();
             self.note_error = true;
@@ -1260,10 +1323,9 @@ impl Composer {
         }
         if !self.writing_edits.is_empty()
             || (self.rich_body_text.is_some() && crate::rte::with(|e| e.doc.blocks.iter().any(|b| b.has_formatting()))) {
-            let large_folded_quote = self.quote.as_ref().is_some_and(|q| !q.open && q.origin.html.len() + q.origin.text.len() >= 512 * 1024);
-            if large_folded_quote && self.rich_body_text.as_ref().is_some_and(|old| {
-                let (_, end, _) = crate::rte::quote::edit_region(old, self.body.text());
-                crate::rte::with(|e| crate::rte::quote::unformatted_reply_prefix(&e.doc).is_some_and(|prefix| end <= prefix))
+            let large_quote = self.quote.as_ref().is_some_and(|q| q.origin.html.len() + q.origin.text.len() >= 512 * 1024);
+            if large_quote && self.rich_body_text.as_ref().is_some_and(|old| {
+                crate::rte::with(|e| crate::rte::quote::can_defer_reply_edit(&e.doc, old, self.body.text()))
             }) { return; }
             // Autosave and explicit Save/Send sync the deferred text as one burst.
             // Edits that can remove formatting still sync at each native step.
@@ -3165,6 +3227,19 @@ mod tests {
         let inline = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
         assert_eq!(inline["cid"], "chart$1@example.test");
         assert_eq!(inline["blobId"], "chart-blob");
+
+        message["bodyValues"]["h"]["value"] = json!(r#"<p>Chart<img src="cId:chart%2FQ1@example.test"></p>"#);
+        message["attachments"][0]["cid"] = json!("<chart/Q1@example.test>");
+        let opening = compose::start(compose::ComposeKind::Reply, Some(&message), "self@example.test", &[]);
+        let mut c = Composer::new("Reply", "", &opening);
+        assert!(c.replace_body_range(0..0, "Thanks"));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert!(sent.html.as_deref().unwrap().contains("cId:chart%2FQ1@example.test"));
+        let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+        let inline = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(inline["cid"], "chart/Q1@example.test");
+        assert_eq!(inline["blobId"], "chart-blob");
     }
 
     #[test]
@@ -3173,15 +3248,15 @@ mod tests {
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
-        let cids = ["team's-chart@example.test", "Costs$(Q1)+tax=15%25@example.test"];
-        let html = format!(r#"<p>Charts</p><img src="cid:{}"><img src="CiD:{}">"#, cids[0], cids[1]);
+        let cids = ["team's-chart@example.test", "Costs$(Q1)+tax=15%@example.test"];
+        let html = format!(r#"<p>Charts</p><img src="cid:{}"><img src="CiD:{}">"#, cids[0], cids[1].replace('%', "%25"));
         let message = json!({
             "id":"original", "subject":"Charts", "from":[{"email":"sender@example.test"}],
             "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":html}},
             "attachments":[
                 {"cid":cids[0],"blobId":"team-chart","type":"image/png","name":"Team.png"},
                 {"cid":format!("<{}>", cids[1]),"blobId":"cost-chart","type":"image/png","name":"Costs.png"},
-                {"blobId":"report","type":"application/pdf","name":"Report.pdf"}
+                {"blobId":"team-chart","type":"image/png","name":"Separately attached.png","disposition":"attachment"}
             ]
         });
         let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "self@example.test", &[]);
@@ -3193,7 +3268,9 @@ mod tests {
         assert_eq!(sent.inline.iter().map(|(cid, _)| cid.as_str()).collect::<Vec<_>>(), cids);
         let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
         let body = &wire["bodyStructure"]["subParts"];
-        assert_eq!(body[1]["blobId"], "report");
+        assert_eq!(body[1]["blobId"], "team-chart");
+        assert_eq!(body[1]["name"], "Separately attached.png");
+        assert_eq!(body[1]["disposition"], "attachment");
         let related = &body[0]["subParts"][1];
         assert_eq!(related["type"], "multipart/related");
         let parts = related["subParts"].as_array().unwrap();
@@ -3376,86 +3453,78 @@ mod tests {
     }
 
     #[test]
-    fn mapped_link_deletion_promotes_the_file_and_undo_rebinds_it() {
-        use crate::rte::html;
+    fn explicit_attachment_removal_outlives_every_body_history_order() {
+        use crate::rte::{html, model::Doc};
+        use mdshared_ui::textarea::MenuAction;
         use serde_json::json;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Action { DeleteLink, Undo, Redo, RemoveRow, Readd }
+        use Action::*;
+
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
-        for (plain, remove_before_redo) in [(false, false), (true, false), (true, true)] {
-            crate::settings::set_pref("plainTextMode", json!(plain));
-            let source = html::export(&crate::rte::model::Doc { blocks: html::import(
-                r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Left</td><td>Right</td></tr></table>"#) });
-            let draft = json!({
-                "id": "saved", "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":source}},
-                "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
-            });
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let source = html::export(&Doc { blocks: html::import(
+            r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        let draft = json!({
+            "id":"saved", "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":source}},
+            "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
+        });
+        let part = crate::jmap::Attachment { blob_id: "plan-blob".into(), name: "Plan.pdf".into(),
+            mime: "application/pdf".into(), size: 5 };
+        let mut sequences = vec![
+            vec![DeleteLink, RemoveRow, Undo, Redo, RemoveRow, Undo, Redo],
+            vec![DeleteLink, RemoveRow, Undo, Readd, RemoveRow, Redo],
+            vec![DeleteLink, RemoveRow, Undo, Redo, Readd, Undo],
+        ];
+        let choices = [DeleteLink, Undo, Redo, RemoveRow, Readd];
+        let mut seed = 937_213u64;
+        for _ in 0..40 {
+            sequences.push((0..80).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                choices[((seed >> 32) % choices.len() as u64) as usize]
+            }).collect());
+        }
+        let ident = json!({"email":"self@example.test"});
+        for (case, sequence) in sequences.into_iter().enumerate() {
             let (opening, _) = compose::start_draft(&draft);
             let mut c = Composer::new("Draft", "", &opening);
             assert!(!c.rich_body_active());
-            let table = c.body.text().find("Left").unwrap();
-            assert!(c.replace_body_range(table..table + 4, "Edited"));
-            c.sync_body();
-            let still_linked = compose::outgoing(&c.form());
-            assert!(still_linked.text.contains("Edited | Right"));
-            assert!(still_linked.html.unwrap().contains("href=\"cid:plan\""));
-            assert_eq!(still_linked.inline[0].1.blob_id, "plan-blob");
-            assert!(still_linked.attachments.is_empty());
-            let name = c.body.text().find("Plan <cid:plan>").unwrap();
-            assert!(c.replace_body_range(name..name + "Plan <cid:plan>".len(), ""));
-            c.sync_body();
-            assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
-            let unlinked = compose::outgoing(&c.form());
-            assert!(!unlinked.text.contains("cid:plan"));
-            assert!(unlinked.html.as_deref().is_none_or(|h| !h.contains("cid:plan")));
-            assert_eq!(unlinked.attachments[0].blob_id, "plan-blob");
-            assert!(unlinked.inline.is_empty());
-            if plain {
-                compose::remove_attachment(0);
-                assert!(compose::attachment_rows().is_empty());
-                assert!(compose::outgoing(&c.form()).attachments.is_empty());
-            }
-            assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
-            c.body_dirty = true;
-            c.sync_body();
-            let undone = compose::outgoing(&c.form());
-            assert!(undone.text.contains("Plan <cid:plan>"));
-            assert!(undone.html.unwrap().contains("href=\"cid:plan\""));
-            assert_eq!(undone.inline[0].1.blob_id, "plan-blob");
-            assert!(undone.attachments.is_empty());
-            assert_eq!(compose::attachment_rows().len(), usize::from(plain));
-            if plain {
-                assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
-                c.missing_files = vec![("Plan.pdf".into(), 5)];
-                let warning = compose::outgoing(&c.form());
-                assert_eq!(warning.missing_files, [("Plan.pdf".into(), 5)]);
-                assert!(warning.missing_attachments.as_deref().unwrap().contains("Plan.pdf"));
-                assert!(warning.attachments.is_empty());
-                c.missing_files.clear();
-                if remove_before_redo {
-                    compose::remove_attachment(0);
-                    assert!(compose::attachment_rows().is_empty());
-                    let still_linked = compose::outgoing(&c.form());
-                    assert_eq!(still_linked.inline[0].1.blob_id, "plan-blob");
-                    assert!(still_linked.html.unwrap().contains("href=\"cid:plan\""));
+            let mut removed = false;
+            for (step, action) in sequence.into_iter().enumerate() {
+                match action {
+                    DeleteLink => {
+                        let linked = "Plan <cid:plan>";
+                        if let Some(at) = c.body.text().find(linked) {
+                            assert!(c.replace_body_range(at..at + linked.len(), ""));
+                        }
+                    }
+                    Undo | Redo => {
+                        let menu = if matches!(action, Undo) { MenuAction::Undo } else { MenuAction::Redo };
+                        if c.body_menu_action(menu) { c.body_dirty = true; c.track_quote(); }
+                    }
+                    RemoveRow if !compose::attachment_rows().is_empty() => {
+                        compose::remove_attachment(0);
+                        removed = true;
+                    }
+                    Readd if removed => {
+                        compose::add_attachments(vec![part.clone()]);
+                        removed = false;
+                    }
+                    _ => {}
                 }
-                assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
-                c.body_dirty = true;
                 c.sync_body();
-                assert!(compose::outgoing(&c.form()).inline.is_empty());
-                if !remove_before_redo {
-                    assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
-                    compose::remove_attachment(0);
+                let out = compose::outgoing(&c.form());
+                let wire = crate::jmap::build_email_object(&out, &ident, "sent", false, "self@example.test").unwrap();
+                if removed {
+                    assert!(out.inline.is_empty() && out.attachments.is_empty(), "case {case}, step {step}, {action:?}");
+                    assert!(!wire.to_string().contains("plan-blob"), "case {case}, step {step}, {action:?}");
+                    assert!(!out.text.contains("cid:plan") && out.html.as_deref().is_none_or(|h| !h.contains("cid:plan")));
+                } else {
+                    assert_eq!(out.inline.len() + out.attachments.len(), 1, "case {case}, step {step}, {action:?}");
+                    assert!(wire.to_string().contains("plan-blob"));
                 }
-                assert!(compose::attachment_rows().is_empty());
-                let sent_after_redo = compose::outgoing(&c.form());
-                let wire = crate::jmap::build_email_object(&sent_after_redo, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
-                assert!(!wire.to_string().contains("plan-blob"));
-                assert!(c.replace_body_range(0..0, "Typed "));
-                c.sync_body();
-                let sent = compose::outgoing(&c.form());
-                assert!(sent.text.starts_with("Typed Title") && !sent.text.contains("cid:plan"));
-                assert!(sent.html.as_deref().is_none_or(|h| !h.contains("cid:plan")));
-                assert!(sent.attachments.is_empty() && sent.inline.is_empty() && compose::attachment_rows().is_empty());
             }
         }
     }
@@ -3542,6 +3611,89 @@ mod tests {
             start.elapsed().as_secs_f64() * 1000.0);
         let out = compose::outgoing(&c.saved_form());
         assert!(out.text.starts_with("xxxxxxBody") && out.text.ends_with("Robin"));
+    }
+
+    #[test]
+    fn large_open_quote_defers_safe_typing_above_the_original() {
+        use crate::rte::{self, model::{Block, Doc, Kind, Marks}};
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        for formatted in [false, true] {
+            compose::reset();
+            let message = "A line from the original.\n".repeat(20_000);
+            let bytes = message.len();
+            assert!(bytes >= 500_000);
+            let mut reply = Block::para("");
+            reply.insert(0, "Reply", &Marks { bold: formatted, ..Default::default() });
+            let mut signature = crate::rte::html::import("<p><strong>Robin</strong></p>").remove(0);
+            signature.signature = true;
+            rte::set_doc(Doc { blocks: vec![reply, Block::new(Kind::Quoted {
+                html: format!("<pre>{message}</pre>"), text: message, open: true, cite: true,
+            }), signature] });
+            let mut c = Composer::new("Reply", "", &compose::Opening::default());
+            assert!(c.quote.as_ref().unwrap().open);
+            let mut sync_times = Vec::new();
+            for _ in 0..32 {
+                assert!(c.replace_body_range(1..1, "x"));
+                let before = std::time::Instant::now();
+                c.sync_formatted_body();
+                sync_times.push(before.elapsed().as_secs_f64() * 1000.0);
+                assert!(c.body_dirty, "safe typing should defer model sync until autosave");
+            }
+            sync_times.sort_by(f64::total_cmp);
+            eprintln!("open quote {bytes} bytes, formatted reply {formatted}, per-key sync median {:.3} ms, max {:.3} ms",
+                sync_times[sync_times.len() / 2], sync_times.last().unwrap());
+            c.sync_body();
+            let sent = compose::outgoing(&c.form());
+            assert!(sent.text.starts_with(&format!("R{}eply\n> A line", "x".repeat(32))));
+            let html = sent.html.as_deref().unwrap();
+            assert!(html.contains("<strong>Robin</strong>") && html.matches("<blockquote").count() == 1);
+            assert_eq!(html.contains(&format!("<strong>R{}eply", "x".repeat(32))), formatted);
+        }
+    }
+
+    #[test]
+    fn quote_prefix_spacing_alone_reports_normalization_on_send() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+            html: "<p><strong>Original</strong></p>".into(), text: "Original".into(), open: true, cite: true,
+        })] });
+        let mut c = Composer::new("Reply", "", &compose::Opening::default());
+        let at = c.body.text().find("> Original").unwrap();
+        assert!(c.replace_body_range(at + 1..at + 2, ""));
+        c.sync_body();
+        assert!(c.note.contains("Formatting was removed"), "{}", c.note);
+        let out = compose::outgoing(&c.form());
+        assert!(out.text.ends_with("> Original"));
+        assert!(out.html.unwrap().contains("<strong>Original</strong>"));
+    }
+
+    #[test]
+    fn a_partial_delete_in_a_projected_address_keeps_the_complete_outgoing_link() {
+        use crate::rte::{self, html, model::Doc};
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        let mut c = Composer::new("Draft", "", &compose::Opening::default());
+        let before = compose::outgoing(&c.form());
+        let at = c.body.text().find("/report>").unwrap();
+        // Exercise the native textarea mutation before it is synced to the model.
+        assert!(c.body.replace_range(at..at + 3, ""));
+        c.body_dirty = true;
+        c.track_quote();
+        c.sync_body();
+        assert!(c.note.contains("displayed address"));
+        let sent = compose::outgoing(&c.form());
+        assert_eq!(sent.text, before.text);
+        assert_eq!(sent.html, before.html);
+        assert!(c.body.text().contains("<https://example.test/report>"));
     }
 
     #[test]
@@ -3800,6 +3952,83 @@ mod tests {
         assert_eq!(out.html.as_deref(), Some(source.as_str()));
         assert_eq!(out.text, "Heading");
         assert_test_pdf(&out);
+    }
+
+    #[test]
+    fn rich_drafts_reopen_with_trailing_spaces_tabs_and_nonbreaking_spaces() {
+        use crate::rte::{html, model::{Block, Doc, Kind, Marks}};
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        for text in ["Title ", "Title\t", "Title\u{a0}", "Title \t\u{a0}  "] {
+            let mut heading = Block::new(Kind::Heading(2));
+            heading.insert(0, text, &Marks::default());
+            let original = Doc { blocks: vec![heading] };
+            let source = html::export(&original);
+            let draft = json!({"id":"draft","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}}});
+            assert!(compose::composer_draft(&draft), "{text:?}");
+            let (opening, _) = compose::start_draft(&draft);
+            let c = Composer::new("Reopened", "", &opening);
+            assert_eq!(c.format_editor().unwrap().doc, original);
+            let out = compose::outgoing(&c.form());
+            assert_eq!(out.text, text);
+            assert_eq!(out.html.as_deref(), Some(source.as_str()));
+
+            let (before, rest) = source.split_once("<span style=\"white-space:pre-wrap\">").unwrap();
+            let (_, after) = rest.split_once("</span>").unwrap();
+            let old_html = format!("{before}{}{after}", html::esc(text));
+            let old_draft = json!({"id":"old-draft","htmlBody":[{"partId":"h","type":"text/html"}],
+                "textBody":[{"partId":"t","type":"text/plain"}],
+                "bodyValues":{"h":{"value":old_html},"t":{"value":text}}});
+            assert!(compose::composer_draft(&old_draft), "old draft {text:?}");
+            let (opening, _) = compose::start_draft(&old_draft);
+            let c = Composer::new("Reopened old draft", "", &opening);
+            assert_eq!(c.format_editor().unwrap().doc, original);
+            assert_eq!(compose::outgoing(&c.form()).text, text);
+        }
+    }
+
+    #[test]
+    fn an_uppercase_cid_image_draft_passes_the_gate_and_keeps_its_mime_part() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let draft = json!({"id":"uppercase-image-draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":r#"<p>Image draft</p><img src="CID:chart%2FQ1@example.test">"#}},
+            "attachments":[{"cid":"<chart/Q1@example.test>","blobId":"chart","type":"image/png","name":"Chart.png"}]
+        });
+        assert!(compose::composer_draft(&draft));
+        let (opening, downloads) = compose::start_draft(&draft);
+        assert_eq!(downloads[0].0, "chart/Q1@example.test");
+        let c = Composer::new("Reopened", "", &opening);
+        let sent = compose::outgoing(&c.form());
+        let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+        let part = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(part["cid"], "chart/Q1@example.test");
+        assert_eq!(part["blobId"], "chart");
+        assert!(sent.attachments.is_empty());
+    }
+
+    #[test]
+    fn a_quote_image_paragraph_creates_no_extra_blank_line_on_reopen() {
+        use crate::rte::{self, html, model::{Block, Doc, Kind}};
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        for blank in [false, true] {
+            let suffix = if blank { "<p><br></p>" } else { "" };
+            let source = html::export(&Doc { blocks: vec![Block::para("Reply"), Block::para("On Tuesday, Ada wrote:"),
+                Block::new(Kind::Quoted { html: format!(r#"<p><img src="cid:chart" alt="Chart"></p>{suffix}"#),
+                    text: if blank { "[Chart]\n" } else { "[Chart]" }.into(), open: true, cite: true })] });
+            let draft = json!({"id":"draft","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}},
+                "attachments":[{"cid":"chart","blobId":"chart-blob","type":"image/png","name":"Chart.png"}]});
+            assert!(compose::composer_draft(&draft));
+            let (opening, _) = compose::start_draft(&draft);
+            let c = Composer::new("Reopened", "", &opening);
+            let sent = compose::outgoing(&c.form());
+            assert!(sent.text.ends_with(if blank { "> [Chart]\n>" } else { "> [Chart]" }), "{:?}", sent.text);
+            assert_eq!(sent.inline[0].1.blob_id, "chart-blob");
+            assert!(rte::to_html().contains("cid:chart"));
+        }
     }
 
     #[test]
