@@ -77,6 +77,8 @@ pub fn run(
         for call in &calls {
             let outcome = if cancel.is_cancelled() {
                 Outcome::error(STOPPED)
+            } else if !defs.iter().any(|def| def.name == call.name) {
+                Outcome::error(tools::cap_publication(&format!("Unknown tool {}.", call.name), tools::MAX_RESULT, &redactor))
             } else {
                 match tools::run_tool(call, ctx) {
                     Ok(o) => o,
@@ -231,6 +233,30 @@ mod tests {
         assert_eq!(body["tools"].as_array().unwrap().len(), tools::tools_for(&s).len());
         assert_eq!(body["tools"][0]["function"]["name"], "search_mail");
         assert_eq!(host.asked().len(), 0);
+    }
+
+    #[test]
+    fn the_agent_and_direct_dispatch_refuse_navigation_when_tools_are_off() {
+        use crate::assistant::config::Actions;
+        let server = FakeServer::start(vec![
+            calls(&[("open_message", "{}"), ("show_folder", "{}")]), says("Done."),
+        ]);
+        let mut s = settings(&server.base);
+        s.lookups = false;
+        s.actions = Actions::Off;
+        let host = Arc::new(tfake::TestHost::new(true));
+        let ctx = ctx(&s, host.clone(), Cancel::new());
+        let mut history = vec![Entry::User { text: "Show mail".into() }];
+        let mut sink = Record::default();
+        run(&provider(&server.base), "sys", &mut history, &ctx, &mut sink).unwrap();
+        for (name, result) in &sink.steps {
+            assert_eq!(*result, Outcome::error(format!("Unknown tool {name}.")));
+            let direct = ToolCall { id: "direct".into(), name: name.clone(), args: json!({}), invalid: false };
+            assert_eq!(tools::run_tool(&direct, &ctx).unwrap(),
+                Outcome::error("Looking things up is switched off in the settings."));
+        }
+        assert_eq!(sink.steps.len(), 2);
+        assert!(host.asked().is_empty());
     }
 
     #[test]

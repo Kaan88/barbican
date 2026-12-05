@@ -308,12 +308,11 @@ impl OpenAi {
         redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        http::check_url(&url)?;
         let key = self.api_key.trim();
         if !key.is_empty() {
             http::check_key(key)?;
         }
-        let client = http::client(false)?;
+        let client = http::client(false, &url)?;
         // the fallback without tools happens at most once per call
         let mut retried = false;
         loop {

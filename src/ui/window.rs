@@ -1533,7 +1533,7 @@ impl Shell {
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
-        self.ai.supersede_navigation();
+        if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
         self.close_reader(cx);
         self.reading = false;
         self.land_first_page(cx, load, demo_list);

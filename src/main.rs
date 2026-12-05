@@ -998,6 +998,7 @@ fn main() -> std::io::Result<()> {
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
+            if first && profile::is_default(profile::current()) { assistant::claude::sweep_startup(); }
             let root = config_dir();
             if let Err(error) = fresh_start::prepare(&root) { fresh_start::record_problem(&root, error); }
             let _ = recovery::prune_saved();

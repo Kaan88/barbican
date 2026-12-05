@@ -14,6 +14,33 @@ fn context(store: &fake::Store, actions: Actions, host: Arc<dyn Host>) -> Ctx {
 }
 
 #[test]
+fn delete_cards_show_every_subject_before_any_write() {
+    let mut store = fake::store();
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let id = format!("review{i:02}");
+        let subject = format!("Review subject {i:02}");
+        store = store.email("a", fake::email(&id, "work", "a@example.test", "b@example.test", &subject,
+            "2026-11-30T00:00:00Z", "", &[]));
+        ids.push(fake::message(&id));
+    }
+    let host = Arc::new(fake::TestHost::new(false));
+    let ctx = context(&store, Actions::Auto, host.clone());
+    for permanent in [false, true] {
+        run(&ctx, "delete_messages", json!({"ids": ids, "permanent": permanent})).unwrap();
+    }
+    run(&ctx, "delete_folder", json!({"folder": "Clients"})).unwrap();
+    let cards = host.asked();
+    assert_eq!(cards.len(), 3);
+    for card in &cards {
+        let details = card.details.as_deref().unwrap();
+        for i in 0..12 { assert!(details.contains(&format!("review{i:02}  Review subject {i:02}"))); }
+    }
+    assert!(store.calls("Email/set").is_empty());
+    assert!(store.calls("Mailbox/set").is_empty());
+}
+
+#[test]
 fn folders_resolve_and_use_mailbox_patches_and_email_updates() {
     let s = fake::store();
     let h = Arc::new(fake::TestHost::new(true));
@@ -172,7 +199,7 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     impl Host for NewMail {
         fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
             assert!(description.contains("2 reviewed messages"));
-            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\noriginal\nshared"));
+            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed messages\noriginal  Reviewed\nshared  Reviewed"));
             let late = fake::email("late", "work", "a@example.test", "b@example.test", "New mail", "2026-11-30T00:00:00Z", "", &[]);
             self.0.clone().email("a", late);
             true

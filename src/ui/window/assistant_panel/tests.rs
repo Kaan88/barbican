@@ -295,20 +295,31 @@ fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_
 }
 
 #[test]
-fn a_reader_switch_blocks_queued_navigation_but_an_assistant_move_does_not() {
+fn assistant_message_and_folder_navigation_keep_later_approvals_live() {
     let mut panel = Panel::default();
     panel.open = true;
     panel.run = Some(Run::new(None, None));
     assert!(panel.run.as_mut().unwrap().begin_navigation());
 
-    panel.context_changed();
-    let run = panel.run.as_mut().unwrap();
-    assert!(run.approval_scope.is_cancelled());
-    run.end_navigation();
-    assert!(run.begin_navigation());
-    run.end_navigation();
+    panel.context_changed(); // open_message changes the reader
+    panel.preview_changed(Some("previous"), Some("opened"));
+    assert!(panel.accepts_approval());
+    panel.run.as_mut().unwrap().end_navigation();
+    assert!(panel.run.as_mut().unwrap().begin_navigation());
+    panel.context_changed(); // show_folder replaces the list and closes the reader
+    assert!(panel.accepts_approval());
+    panel.run.as_mut().unwrap().end_navigation();
 
-    panel.context_changed();
+    let (event, later) = approval_event("Move mail", tools::Approve {
+        report_after: false, html_links: None, name: "move_messages", details: None,
+        confirm_label: None, always: true, danger: false,
+    });
+    panel.event(event);
+    assert_eq!(later.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    panel.context_changed(); // user changes the reader or folder
+    assert_eq!(later.unwrap().try_recv(), Ok(false));
+    assert!(!panel.accepts_approval());
     let run = panel.run.as_mut().unwrap();
     assert!(!run.begin_navigation());
     assert!(!run.cancel.is_cancelled());

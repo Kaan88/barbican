@@ -26,8 +26,10 @@ fn redirect_policy(idempotent: bool) -> reqwest::redirect::Policy {
 
 /// A client for one request (no total timeout: the stream has its own idle limit). `idempotent`:
 /// the requests it sends have no body (a GET), so any same-origin redirect may be followed.
-pub(crate) fn client(idempotent: bool) -> Result<reqwest::Client, ProviderError> {
+pub(crate) fn client(idempotent: bool, url: &str) -> Result<reqwest::Client, ProviderError> {
+    let url = check_url(url)?;
     let builder = reqwest::Client::builder().redirect(redirect_policy(idempotent));
+    let builder = if url.scheme() == "http" { builder.no_proxy() } else { builder };
     #[cfg(test)]
     let builder = builder.no_proxy();
     builder
@@ -36,10 +38,28 @@ pub(crate) fn client(idempotent: bool) -> Result<reqwest::Client, ProviderError>
 }
 
 /// The address must parse before anything is sent (`fetch` throws `… is not a valid URL.`).
-pub(crate) fn check_url(url: &str) -> Result<(), ProviderError> {
+fn check_url(url: &str) -> Result<reqwest::Url, ProviderError> {
     match reqwest::Url::parse(url) {
-        Ok(u) if matches!(u.scheme(), "http" | "https") => Ok(()),
+        Ok(u) if u.scheme() == "https" => Ok(u),
+        Ok(u) if u.scheme() == "http" => {
+            let loopback = u.host_str().is_some_and(|host| {
+                host.eq_ignore_ascii_case("localhost")
+                    || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            });
+            if loopback { Ok(u) } else { Err(ProviderError::new("Use HTTPS for this AI provider. Plain HTTP is allowed only on loopback.")) }
+        }
         _ => Err(ProviderError::new(format!("{url} is not a valid URL."))),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn plaintext_provider_urls_are_limited_to_loopback() {
+    for url in ["http://localhost:8181/v1", "http://127.0.0.2/v1", "http://[::1]/v1", "https://provider.example.test/v1"] {
+        assert!(check_url(url).is_ok(), "{url}");
+    }
+    for url in ["http://provider.example.test/v1", "http://localhost.example.test", "http://192.168.1.2", "http://[::]"] {
+        assert!(check_url(url).unwrap_err().message.contains("Use HTTPS"), "{url}");
     }
 }
 

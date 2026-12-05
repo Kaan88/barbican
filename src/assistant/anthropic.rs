@@ -377,9 +377,8 @@ impl Anthropic {
         redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         let url = format!("{}/messages", self.base_url);
-        http::check_url(&url)?;
         let headers = auth_headers(self.api_key.trim())?;
-        let client = http::client(false)?;
+        let client = http::client(false, &url)?;
         // Signed thinking blocks cannot be replayed after their contents are redacted.
         let mut strip_thinking = history.iter().any(|entry| {
             let Entry::Assistant(AssistantTurn { raw: Raw::Anthropic { content }, .. }) = entry else { return false };
@@ -452,7 +451,7 @@ pub(super) fn fetch_models_with_redaction(
 async fn fetch_models_async(base: String, key: String, redactor: &super::redact::Redactor, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
     let headers = auth_headers(&key)?;
     // GETs only
-    let client = http::client(true)?;
+    let client = http::client(true, &format!("{base}/models"))?;
     let mut out = Vec::new();
     let mut after = String::new();
     for _ in 0..MODEL_PAGES {
@@ -460,7 +459,6 @@ async fn fetch_models_async(base: String, key: String, redactor: &super::redact:
         if !after.is_empty() {
             url.push_str(&format!("&after_id={}", encode_uri_component(&after)));
         }
-        http::check_url(&url)?;
         let mut resp = http::send(client.get(&url).headers(headers.clone()), cancel).await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
