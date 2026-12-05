@@ -401,17 +401,9 @@ mod row_source_tests {
     #[test]
     #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
     fn live_cross_account_writes() {
-        const URL: &str = "http://127.0.0.1:18090";
         let connect = |user: &str, var: &str| -> Arc<jmap::Client> {
             let pw = std::env::var(var).expect("the loopback test password");
-            let mut c = jmap::Client::connect(URL, user, &pw, "").expect("loopback sign-in");
-            for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-                // the server advertises itself by name (http://localhost:18090, or https://localhost when it was
-                // started without its public URL): connect only to the loopback listener
-                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/").or_else(|| u.strip_prefix("https://localhost/"))) { c.session[key] = json!(format!("{URL}/{path}")); }
-            }
-            c.set_live_session(c.session.clone());
-            Arc::new(c)
+            Arc::new(crate::live_stalwart::connect(user, &pw))
         };
         let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
         let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");

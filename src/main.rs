@@ -60,6 +60,8 @@ mod identities;
 mod masked;
 mod subaddr;
 mod jmap;
+#[cfg(test)]
+mod live_stalwart;
 mod jmap_discovery;
 mod mail_operations;
 mod mailview;

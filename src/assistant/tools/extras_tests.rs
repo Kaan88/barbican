@@ -112,18 +112,9 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     assert!(!requests[1].contains("Take tea"));
 }
 
-const LOCAL: &str = "http://127.0.0.1:18090";
 fn connect(user: &str, pass_env: &str) -> Arc<Client> {
     let pass = std::env::var(pass_env).expect("set the local fixture account's password");
-    let mut c = Client::connect(LOCAL, user, &pass, "").expect("local Stalwart");
-    for k in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        if let Some(path) = c.session[k].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) {
-            c.session[k] = json!(format!("{LOCAL}/{path}"));
-        }
-        if let Some(u) = c.session[k].as_str() { assert!(u.starts_with(&format!("{LOCAL}/"))); }
-    }
-    c.set_live_session(c.session.clone());
-    Arc::new(c)
+    Arc::new(crate::live_stalwart::connect(user, &pass))
 }
 
 fn reply(c: &Client) -> Value {

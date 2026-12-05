@@ -470,7 +470,7 @@ fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<
             return Err(CONTACT_CHANGED.into());
         }
         #[cfg(test)]
-        if c.base == "http://127.0.0.1:18090" && std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() {
+        if std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() && c.base == crate::live_stalwart::url() {
             let shapes: Vec<_> = patch.iter().map(|(path, value)| (path, if value.is_array() { "array" } else { "value" })).collect();
             eprintln!("ContactCard/set with ifInState, properties {shapes:?}");
         }

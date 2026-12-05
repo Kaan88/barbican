@@ -1781,14 +1781,7 @@ mod tests {
     use super::*;
 
     fn fixture_client(name: &str, password: &str) -> jmap::Client {
-        let mut client = jmap::Client::connect("http://127.0.0.1:18090", name, password, "").expect("local fixture signs in");
-        // The listener is bound to 127.0.0.1 and advertises its localhost alias.
-        let api = reqwest::Url::parse(client.session["apiUrl"].as_str().unwrap()).unwrap();
-        assert_eq!(api.scheme(), "http");
-        assert_eq!(api.port(), Some(18090));
-        assert!(matches!(api.host_str(), Some("127.0.0.1" | "localhost")));
-        client.base = api.origin().ascii_serialization();
-        client
+        crate::live_stalwart::connect(name, password)
     }
 
     #[test]
@@ -1940,9 +1933,8 @@ mod tests {
     #[test]
     #[ignore]
     fn live_calhook() {
-        let url = "http://localhost:18090";
-        let alice = Arc::new(jmap::Client::connect(url, "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in"));
-        let bob = Arc::new(jmap::Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
+        let alice = Arc::new(fixture_client("alice@barbican.test", "alice-pw-1234"));
+        let bob = Arc::new(fixture_client("bob@barbican.test", "bob-pw-1234"));
         let stamp = chrono::Utc::now().timestamp_millis();
         let tag = format!("v31cal-{stamp}-");
         let mine = |c: &jmap::Client| -> Vec<Value> { calendar::fetch_all(c).unwrap().events.into_iter().filter(|e| e["uid"].as_str().is_some_and(|u| u.starts_with(&tag))).collect() };
@@ -1988,11 +1980,13 @@ mod tests {
 
         // G-006: local and LAN feeds are refused before anything is made or fetched
         let cals_before = calendar::fetch_all(&alice).unwrap().cals.len();
-        for feed in ["webcal://127.0.0.1:18090/feed.ics", "http://localhost/feed.ics", "https://192.168.1.3/cal.ics", "webcals://printer.local/x.ics"] {
+        let local = format!("{}/feed.ics", alice.base);
+        let webcal = local.replacen("http:", "webcal:", 1);
+        for feed in [webcal.as_str(), "http://localhost/feed.ics", "https://192.168.1.3/cal.ics", "webcals://printer.local/x.ics"] {
             let r = cal_extra::save_subscription(&alice, "", feed, "Guard probe", "#3b82f6", 60);
             check(r.is_err(), &format!("webcal: {feed} refused ({r:?})"));
         }
-        let sub = json!({"url": "http://127.0.0.1:18090/feed.ics", "calendarId": target});
+        let sub = json!({"url": local, "calendarId": target});
         let r = cal_extra::refresh_feed(&alice, &sub);
         check(r.is_err(), &format!("webcal: a stored local feed is refused on refresh too ({r:?})"));
         check(calendar::fetch_all(&alice).unwrap().cals.len() == cals_before, "webcal: no calendar was made");

@@ -1592,7 +1592,7 @@ mod tests {
     #[ignore]
     fn live_cal_editor() {
         use crate::cal_extra as cx;
-        let c = crate::jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let c = crate::live_stalwart::connect("alice@barbican.test", "alice-pw-1234");
         let acc = c.account_for("urn:ietf:params:jmap:calendars");
         let l = crate::calendar::fetch_all(&c).expect("loaded");
         let sid = l.cals.iter().find(|c| c["isDefault"] == true).or(l.cals.first()).and_then(|c| c["id"].as_str()).expect("a calendar").to_string();

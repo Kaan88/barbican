@@ -3,19 +3,11 @@ use super::*;
 use crate::{files_view as preview, files_x as transfer};
 use std::path::PathBuf;
 
-const URL: &str = "http://127.0.0.1:18090";
 const EML: &[u8] = b"From: Alice <alice@barbican.test>\r\nTo: Bob <bob@barbican.test>\r\nSubject: File preview fixture\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPreview body.\r\n";
 
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
-    let mut client = Client::connect(URL, user, &password, "").expect("loopback sign-in");
-    for k in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        if let Some(path) = client.session[k].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) {
-            client.session[k] = json!(format!("{URL}/{path}"));
-        }
-    }
-    client.set_live_session(client.session.clone());
-    client
+    crate::live_stalwart::connect(user, &password)
 }
 
 struct Cleanup<'a> {

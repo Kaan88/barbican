@@ -4,35 +4,9 @@ use crate::{gsearch, jmap, quick_rules};
 use base64::Engine;
 use std::collections::BTreeSet;
 
-// Stalwart listens on 127.0.0.1 and advertises localhost as the JMAP origin.
-const URL: &str = "http://localhost:18090";
-
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
-    let mut c = Client::connect(URL, user, &password, "").expect("loopback sign-in");
-    c.session = loopback_urls(c.session);
-    c.set_live_session(c.session.clone());
-    c
-}
-
-fn loopback_urls(mut session: Value) -> Value {
-    // Redirect only the fixture's known localhost aliases to its test listener. After a
-    // restart Stalwart may advertise the default HTTPS session URLs until setup settles.
-    for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        let path = session[key].as_str().and_then(|url| {
-            url.strip_prefix("http://127.0.0.1:18090/").or_else(|| url.strip_prefix("https://localhost/"))
-        });
-        if let Some(path) = path {
-            session[key] = json!(format!("{URL}/{path}"));
-        }
-    }
-    session
-}
-
-fn refresh_loopback(c: &Client) -> Result<(), String> {
-    c.refresh_session()?;
-    c.set_live_session(loopback_urls(c.session_snapshot()));
-    Ok(())
+    crate::live_stalwart::connect(user, &password)
 }
 
 fn fixture_snapshot(c: &Client) -> [BTreeSet<String>; 7] {
@@ -254,7 +228,7 @@ fn live_shared_mailbox() {
         assert!(result[0][1]["updated"].get(&folder).is_some(), "ACL update: {:?}", result[0][1]["notUpdated"]);
     };
     grant(json!({"mayReadItems": true, "maySetSeen": true, "maySetKeywords": true}));
-    refresh_loopback(&alice).unwrap();
+    crate::live_stalwart::refresh(&alice).unwrap();
     let shared = crate::shared_mail::fetch(&alice, false).expect("rediscover shares through Alice");
     assert!(shared.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
     let user = "alice@barbican.test";
@@ -275,7 +249,7 @@ fn live_shared_mailbox() {
     assert!(matching(&alice, &tag).is_empty());
     eprintln!("PASS shared folder discovery, list, reader and star route through the grantor's account");
     grant(Value::Null);
-    refresh_loopback(&alice).unwrap();
+    crate::live_stalwart::refresh(&alice).unwrap();
     let after = crate::shared_mail::fetch(&alice, false).expect("rediscover after revoke");
     assert!(!after.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
     drop(cleanup);
@@ -733,7 +707,7 @@ fn live_mailsafe_replays_an_interrupted_create_and_fences_the_late_request() {
         let first = Arc::new(Mutex::new(None::<Value>));
         let captured = first.clone();
         let real = alice.clone();
-        let fault = Client::fake(URL, &alice.account, &[], move |calls| {
+        let fault = Client::fake(&crate::live_stalwart::url(), &alice.account, &[], move |calls| {
             if calls[0][0] == "Email/set" && calls[0][1]["create"].is_object() {
                 let mut original = captured.lock().unwrap();
                 if let Some(first) = original.as_ref() {
@@ -896,7 +870,7 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         let fail_restore = Arc::new(AtomicBool::new(true));
         let fail = fail_restore.clone();
         let real = alice.clone();
-        let fault = Client::fake(URL, &alice.account, &[], move |calls| {
+        let fault = Client::fake(&crate::live_stalwart::url(), &alice.account, &[], move |calls| {
             if fail.load(Ordering::Relaxed) && calls[0][0] == "Email/set" {
                 assert!(calls[0][1].get("destroy").is_none(), "undo may only restore the server copy");
                 let id = calls[0][1]["update"].as_object().unwrap().keys().next().unwrap();
@@ -937,7 +911,7 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let acknowledged = Arc::new(std::sync::Mutex::new(None));
         let reply_id = acknowledged.clone();
         let source = bob.clone();
-        let sender = Client::fake(URL, &bob.account, &[], move |calls| {
+        let sender = Client::fake(&crate::live_stalwart::url(), &bob.account, &[], move |calls| {
             let replies = source.request(calls.clone())?;
             if calls[0][0] == "EmailSubmission/set" {
                 if let Some(id) = replies[0][1]["created"]["s"]["id"].as_str() {
@@ -986,7 +960,7 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         // Expose the two real loopback accounts as different mail and submission targets.
         // Any draft request against the default account fails this test before reaching it.
         let route = bob.clone();
-        let mut client = Client::fake(URL, &alice.account, &[], move |calls| {
+        let mut client = Client::fake(&crate::live_stalwart::url(), &alice.account, &[], move |calls| {
             for call in calls.as_array().unwrap() {
                 assert_eq!(call[1]["accountId"], route.account, "a restored draft ID must stay in Bob's account");
             }
@@ -1036,7 +1010,7 @@ fn live_low_review_regressions() {
     struct TestFolder<'a>(&'a Client, String);
     impl Drop for TestFolder<'_> {
         fn drop(&mut self) {
-            if let Err(error) = refresh_loopback(self.0).and_then(|_| self.0.delete_mailbox(&self.1)) {
+            if let Err(error) = crate::live_stalwart::refresh(self.0).and_then(|_| self.0.delete_mailbox(&self.1)) {
                 eprintln!("Could not clean up the added folder: {error}");
             }
         }
@@ -1142,7 +1116,7 @@ fn live_shared_conversation_rights() {
         for id in created_folders.borrow().iter().rev() {
             if let Err(error) = alice.delete_mailbox(id) { eprintln!("Could not remove temporary folder {id}: {error}"); }
         }
-        if let Err(error) = refresh_loopback(&bob) { eprintln!("Could not refresh Bob's fixture session: {error}"); }
+        if let Err(error) = crate::live_stalwart::refresh(&bob) { eprintln!("Could not refresh Bob's fixture session: {error}"); }
         let mut owned = created_folders.borrow().clone();
         owned.push(trash.clone());
         let notices = match notice_fixtures::list_shares(&bob) {
@@ -1188,7 +1162,7 @@ fn live_shared_conversation_rights() {
     let user = bob.login_key();
     unified::set_active(bob.clone());
     let refresh_rights = || {
-        refresh_loopback(&bob).unwrap();
+        crate::live_stalwart::refresh(&bob).unwrap();
         shared_mail::install(bob.state_key(), user.into(), shared_mail::fetch(&bob, false).unwrap());
     };
     refresh_rights();
