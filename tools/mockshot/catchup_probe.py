@@ -1,6 +1,8 @@
 """Probe the catch-up UI on unswitched private desktops using demo fixtures."""
 import argparse
 import json
+import os
+import re
 from pathlib import Path
 import time
 
@@ -20,7 +22,28 @@ def wait_for(read, check, timeout=8):
 
 def run(exe, out, theme):
     out.mkdir(parents=True, exist_ok=True)
-    app = App(exe, out, free_port(8893), "catchup-probe", "mockups", private_desktop=True)
+    home = out / "fixture-home"
+    projects = home / ".claude" / "projects"
+    projects.mkdir(parents=True, exist_ok=True)
+    projects_to_check = []
+    for suffix in ("a", "b"):
+        scratch_name = "mdmail-claude-" + suffix * 32
+        cwd = out / "runtime" / "app" / scratch_name / "cwd"
+        project = projects / re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+        project.mkdir(exist_ok=True)
+        if suffix == "a":
+            (project / ".mdmail-owned-project").write_text(scratch_name, encoding="ascii")
+        projects_to_check.append(project)
+
+    original_home = os.environ.get("USERPROFILE")
+    os.environ["USERPROFILE"] = str(home)
+    try:
+        app = App(exe, out, free_port(8893), "catchup-probe", "mockups", private_desktop=True)
+    finally:
+        if original_home is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = original_home
 
     def send(command):
         answer = app.send(command)
@@ -35,6 +58,8 @@ def run(exe, out, theme):
         send(f"screenshot {out / (name + '.png')}")
 
     try:
+        assert not projects_to_check[0].exists(), "named profile startup left an owned project"
+        assert projects_to_check[1].is_dir(), "named profile startup removed an unmarked project"
         send("resize 1280 800")
         send(f"theme {theme}")
         send("open 0")

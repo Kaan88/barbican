@@ -73,7 +73,15 @@ fn settings_tests_the_fake_cli_and_reports_its_version() {
     };
     let check = crate::ui::assistant_settings::Check::Connection(Kind::Claude);
     let mut progress = Vec::new();
-    let result = check.run(&mut settings, &Cancel::new(), &mut |m| progress.push(m), None);
+    let settings_path = settings.claude_path.clone();
+    let mut confirmations = 0;
+    let mut approve = |path: &std::path::Path| {
+        assert_eq!(path.file_name(), std::path::Path::new(&settings_path).file_name());
+        confirmations += 1;
+        true
+    };
+    let result = check.run(&mut settings, &Cancel::new(), &mut |m| progress.push(m), Some(&mut approve));
+    assert_eq!(confirmations, 1);
     assert_eq!(progress, ["Found test-cli 1.0. Asking default…"]);
     assert_eq!(result, ("Works: test-cli 1.0, default said “OK”.".into(), true));
     assert!(std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap().contains("Reply with the single word OK."));

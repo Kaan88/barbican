@@ -423,7 +423,11 @@ impl Executable {
     }
 }
 
-fn approval_dir() -> PathBuf { crate::config_dir().join("claude-approvals") }
+#[cfg(not(test))]
+fn approval_dir(_: &Path) -> PathBuf { crate::config_dir().join("claude-approvals") }
+
+#[cfg(test)]
+fn approval_dir(path: &Path) -> PathBuf { path.parent().expect("test fixture path").join("claude-approvals") }
 
 const NEED_APPROVAL: &str = "Approve the Claude executable with Test connection in Assistant settings.";
 
@@ -450,11 +454,12 @@ impl Session {
         let executable = Executable::read(find(&settings.claude_path)?)?;
         #[cfg(test)]
         if ctx.is_none() { return Ok(executable); } // find() accepts only explicit test fixtures in this build
-        let Some(ctx) = ctx else { return authorize_in(executable, &approval_dir(), cancel, None); };
+        let root = approval_dir(&executable.path);
+        let Some(ctx) = ctx else { return authorize_in(executable, &root, cancel, None); };
         let mut ask = |path: &Path| ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
             Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(path.to_string_lossy().into_owned()),
                 confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel);
-        authorize_in(executable, &approval_dir(), cancel, Some(&mut ask))
+        authorize_in(executable, &root, cancel, Some(&mut ask))
     }
 
     pub(super) fn run_authorized(&mut self, executable: &Executable, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
@@ -499,7 +504,8 @@ pub fn ping(settings: &Settings, cancel: &Cancel, approval: Option<&mut dyn FnMu
     let executable = Executable::read(find(&settings.claude_path)?)?;
     #[cfg(test)]
     if approval.is_none() { return Ok((ping_path(&executable.path, cancel)?, executable.path)); }
-    let executable = authorize_in(executable, &approval_dir(), cancel, approval)?;
+    let root = approval_dir(&executable.path);
+    let executable = authorize_in(executable, &root, cancel, approval)?;
     executable.verify()?;
     Ok((ping_path(&executable.path, cancel)?, executable.path))
 }
