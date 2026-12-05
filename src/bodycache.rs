@@ -1,7 +1,7 @@
 //! In-memory cache of opened (and prefetched) message bodies, so switching between messages
 //! shows the next one at once instead of waiting for a round trip.
 //!
-//! Keyed by account (the client's `state_key`) and the listed message id. Bounded by entry
+//! Keyed by the client's account scope and the server's message id. Bounded by entry
 //! count and by bytes, least recently used out first. A message body never changes in JMAP,
 //! only its keywords and mailboxes do: list syncs patch those in (`patch`), and drop what was
 //! removed (`remove`). Conversations (the thread strip) are cached per thread id and dropped
@@ -20,17 +20,18 @@ const MAX_THREAD_BYTES: usize = 8 * 1024 * 1024;
 
 type Key = (String, String);
 
-fn local_ids(ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String)
-    -> (HashMap<String, HashSet<String>>, HashMap<String, HashSet<String>>) {
-    let mut listed = HashMap::<String, HashSet<String>>::new();
+fn local_ids(ids: &[String], account: impl Fn(&str) -> Option<String>) -> HashMap<String, HashSet<String>> {
     let mut server = HashMap::<String, HashSet<String>>::new();
     for id in ids {
         if let Some(owner) = account(id) {
-            listed.entry(owner.clone()).or_default().insert(id.clone());
-            server.entry(owner).or_default().insert(real(id));
+            server.entry(owner).or_default().insert(crate::unified::real_id(id).into());
         }
     }
-    (listed, server)
+    server
+}
+
+fn body_key(account: &str, id: &str) -> Key {
+    (account.into(), crate::unified::real_id(id).into())
 }
 
 pub struct BodyCache {
@@ -106,18 +107,18 @@ impl BodyCache {
     }
 
     pub fn get(&mut self, account: &str, id: &str) -> Option<Arc<Value>> {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         let v = self.bodies.get(&k)?.0.clone();
         Self::touch(&mut self.order, &k);
         Some(v)
     }
 
     pub fn contains(&self, account: &str, id: &str) -> bool {
-        self.bodies.contains_key(&(account.to_string(), id.to_string()))
+        self.bodies.contains_key(&body_key(account, id))
     }
 
     pub fn put(&mut self, account: &str, id: &str, m: Value) -> Arc<Value> {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         let w = weight(&m);
         let v = Arc::new(m);
         if let Some((_, old)) = self.bodies.insert(k.clone(), (v.clone(), w)) { self.bytes -= old; }
@@ -137,7 +138,7 @@ impl BodyCache {
     /// Store a message's prepared body (sanitised on the fetch thread) beside it; nothing for a
     /// message that is not cached (a fetch from before a clear stored nothing).
     pub fn put_prepared(&mut self, account: &str, id: &str, prepared: Arc<crate::Prepared>) {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         if !self.bodies.contains_key(&k) { return; }
         let w = prepared_weight(&prepared);
         if let Some(old) = self.prepared.insert(k.clone(), prepared) { self.bytes -= prepared_weight(&old); }
@@ -153,7 +154,7 @@ impl BodyCache {
 
     /// The message's prepared body, if it is cached (the normal open path).
     pub fn get_prepared(&mut self, account: &str, id: &str) -> Option<Arc<crate::Prepared>> {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         let v = self.prepared.get(&k).cloned()?;
         Self::touch(&mut self.order, &k);
         Some(v)
@@ -167,7 +168,7 @@ impl BodyCache {
 
     /// A sync brought a fresh copy of a listed message: take over its keywords and mailboxes.
     pub fn patch(&mut self, account: &str, id: &str, fresh: &Value) {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         let Some((v, _)) = self.bodies.get_mut(&k) else { return };
         let m = Arc::make_mut(v);
         for key in ["keywords", "mailboxIds"] {
@@ -178,7 +179,7 @@ impl BodyCache {
     /// The reader fetched the whole body of a cached message: keep it (and its fetch limit) so a
     /// reopen does not show the cut one again. Nothing is added for a message that is not cached.
     pub fn set_bodies(&mut self, account: &str, id: &str, full: &Value) {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         let Some((v, old)) = self.bodies.get_mut(&k) else { return };
         let m = Arc::make_mut(v);
         for key in ["bodyValues", "__cidBodyValues", "__bodyLimit"] {
@@ -192,7 +193,7 @@ impl BodyCache {
     }
 
     pub fn remove(&mut self, account: &str, id: &str) {
-        let k = (account.to_string(), id.to_string());
+        let k = body_key(account, id);
         self.drop_body(&k);
         if let Some(i) = self.order.iter().position(|x| *x == k) { self.order.remove(i); }
     }
@@ -226,12 +227,12 @@ impl BodyCache {
 
     /// A local action changed messages (read, flag, tag): the cached bodies and the rows of
     /// cached conversations take the change too, in whichever account holds them. `ids` are
-    /// list ids; `real` maps one to the server's id (conversation rows use those).
-    pub fn patch_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String, f: &dyn Fn(&mut Value)) {
+    /// list ids. The account resolver sees the original id so it can select the right source.
+    pub fn patch_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, f: &dyn Fn(&mut Value)) {
         if self.bodies.is_empty() && self.threads.is_empty() { return; }
-        let (listed, server) = local_ids(ids, account, real);
+        let server = local_ids(ids, account);
         for ((acc, id), (v, _)) in self.bodies.iter_mut() {
-            if listed.get(acc).is_some_and(|ids| ids.contains(id)) { f(Arc::make_mut(v)); }
+            if server.get(acc).is_some_and(|ids| ids.contains(id)) { f(Arc::make_mut(v)); }
         }
         for ((acc, _), (rows, _)) in self.threads.iter_mut() {
             let Some(ids) = server.get(acc) else { continue; };
@@ -246,10 +247,10 @@ impl BodyCache {
 
     /// Messages left the list by a local action (moved, deleted): their bodies go, and so do
     /// the conversations they were in (re-read on the next open).
-    pub fn remove_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String) {
+    pub fn remove_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>) {
         if self.bodies.is_empty() && self.threads.is_empty() { return; }
-        let (listed, server) = local_ids(ids, account, real);
-        let keys: Vec<Key> = self.bodies.keys().filter(|(acc, id)| listed.get(acc).is_some_and(|ids| ids.contains(id))).cloned().collect();
+        let server = local_ids(ids, account);
+        let keys: Vec<Key> = self.bodies.keys().filter(|(acc, id)| server.get(acc).is_some_and(|ids| ids.contains(id))).cloned().collect();
         for (a, id) in keys { self.remove(&a, &id); }
         let gone: Vec<Key> = self.threads.iter()
             .filter(|((acc, _), (rows, _))| server.get(acc).is_some_and(|ids| {
@@ -393,23 +394,28 @@ mod tests {
     #[test]
     fn local_actions_reach_bodies_and_conversations() {
         let mut c = BodyCache::default();
-        c.put("a", "u:1", msg("1", "x"));
+        let listed = crate::unified::row_id("login", Some("shared"), "1");
+        c.put("a", &listed, msg("1", "x"));
+        c.put("a", "1", msg("1", "replacement"));
+        assert_eq!(c.len(), 1);
+        assert!(Arc::ptr_eq(&c.get("a", "1").unwrap(), &c.get("a", &listed).unwrap()));
         c.put("b", "2", msg("2", "y"));
         c.put_thread("a", "t1", vec![json!({"id": "1", "keywords": {}}), json!({"id": "3", "keywords": {}})]);
         c.put_thread("b", "t1", vec![json!({"id": "1", "keywords": {}}), json!({"id": "3", "keywords": {}})]);
-        let real = |i: &str| i.trim_start_matches("u:").to_string();
         let account = |id: &str| Some(if id == "2" { "b" } else { "a" }.to_string());
-        c.patch_local(&["u:1".to_string()], account, real, &|m: &mut Value| m["keywords"]["$seen"] = json!(true));
-        assert_eq!(c.get("a", "u:1").unwrap()["keywords"]["$seen"], true);
+        c.patch_local(std::slice::from_ref(&listed), account, &|m: &mut Value| m["keywords"]["$seen"] = json!(true));
+        assert_eq!(c.get("a", "1").unwrap()["keywords"]["$seen"], true);
         let t = c.thread("a", "t1").unwrap();
         assert_eq!(t[0]["keywords"]["$seen"], true, "the strip's row follows");
         assert!(t[1]["keywords"]["$seen"].is_null());
         assert!(c.thread("b", "t1").unwrap()[0]["keywords"]["$seen"].is_null());
-        c.remove_local(&["3".to_string()], account, real);
+        c.remove_local(&["3".to_string()], account);
         assert!(c.thread("a", "t1").is_none(), "a conversation that lost a message is re-read");
         assert!(c.thread("b", "t1").is_some());
-        assert!(c.contains("a", "u:1") && c.contains("b", "2"));
-        c.remove_local(&["2".to_string()], account, real);
+        assert!(c.contains("a", &listed) && c.contains("b", "2"));
+        c.remove_local(&[listed], account);
+        assert!(!c.contains("a", "1"));
+        c.remove_local(&["2".to_string()], account);
         assert!(!c.contains("b", "2"));
     }
 

@@ -824,7 +824,8 @@ fn from_of(m: &Value) -> String {
 /// each message once (the seen check comes before anything is converted), each credited to the
 /// identity it came from. `ids`: (address, name) of every identity; `login`: other own addresses.
 pub(crate) fn owns_cache_scope(scope: &str, login: &str) -> bool {
-    !login.is_empty() && scope.split_once('\n').is_some_and(|(owner, _)| owner == login)
+    !login.is_empty() && scope.strip_prefix("account:").and_then(|s| s.split_once('\n'))
+        .is_some_and(|(owner, _)| owner == login)
 }
 
 pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String]) -> Vec<Found> {

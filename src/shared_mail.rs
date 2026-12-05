@@ -227,8 +227,21 @@ pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), Stri
     Ok(())
 }
 
-pub fn ids(prefs: &Settings, key: &str, owner: &str) -> Option<Vec<String>> {
-    Some(prefs.prefs.get(key)?[owner].as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+pub fn all_folder_ids(prefs: &Settings, owner: &str) -> Option<Vec<String>> {
+    let all = prefs.prefs.get(ALL_FOLDERS)?;
+    let value = all.get(owner).or_else(|| all.get(owner.strip_prefix("account:")?))?;
+    Some(value.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+}
+
+/// Move older login/account keys to the account scope. An explicit new selection wins.
+pub(crate) fn migrate_all_folders(prefs: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(all) = prefs.get_mut(ALL_FOLDERS).and_then(Value::as_object_mut) else { return false };
+    let legacy: Vec<_> = all.keys().filter(|k| !k.starts_with("account:") && k.contains('\n')).cloned().collect();
+    let changed = !legacy.is_empty();
+    for key in legacy {
+        if let Some(value) = all.remove(&key) { all.entry(format!("account:{key}")).or_insert(value); }
+    }
+    changed
 }
 
 fn save_ids(key: &str, owner: &str, ids: Vec<String>) {
@@ -321,7 +334,7 @@ pub fn settings_rows(p: &Settings) -> Vec<SettingRow> {
         rows.push(setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }));
         if on {
             let boxes = mail::mailboxes();
-            let selected = ids(p, ALL_FOLDERS, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            let selected = all_folder_ids(p, &owner).unwrap_or_else(|| default_all_folders(&boxes));
             for b in &boxes {
                 let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
                 rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
@@ -348,7 +361,7 @@ pub fn change(key: &str) {
         "folder" => {
             let boxes = mail::mailboxes();
             if !boxes.iter().any(|b| b["id"] == target) { return; }
-            let mut selected = ids(&prefs, ALL_FOLDERS, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            let mut selected = all_folder_ids(&prefs, &owner).unwrap_or_else(|| default_all_folders(&boxes));
             if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
             else { selected.push(target.into()); }
             save_ids(ALL_FOLDERS, &owner, selected);

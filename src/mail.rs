@@ -2136,7 +2136,7 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
             else { f(m); }
         }
     });
-    crate::bodycache::with(|b| b.patch_local(ids, cache_account, |i| crate::unified::real_id(i).to_string(), &f));
+    crate::bodycache::with(|b| b.patch_local(ids, cache_account, &f));
     crate::CUR_MSG.with(|x| {
         if let Some((m, _)) = x.borrow_mut().as_mut() {
             if let Some(id) = m["__rowId"].as_str().or_else(|| m["id"].as_str()) {
@@ -2150,7 +2150,7 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
 /// selection follow.
 pub fn remove_local(ids: &[String]) {
     let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
-    crate::bodycache::with(|b| b.remove_local(ids, cache_account, |i| crate::unified::real_id(i).to_string()));
+    crate::bodycache::with(|b| b.remove_local(ids, cache_account));
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         l.removals += 1;
@@ -3830,7 +3830,7 @@ mod tests {
     fn test_client() -> Client { Client::fake("https://mail.example.test", "a", &[], |_| Ok(vec![])) }
 
     #[test]
-    fn paging_collapsed_all_inboxes_keeps_failed_source_rows_and_reports_its_error() {
+    fn paging_collapsed_all_inboxes_keeps_rows_for_a_login_rejected_during_discovery() {
         let row = |source, id| json!({"__src":source,"id":id,"__threadMembers":[]});
         LIST.with(|l| {
             let mut l = l.borrow_mut();
@@ -3841,9 +3841,12 @@ mod tests {
         });
         let load = start_more().unwrap();
         let page = crate::jmap::ListPage { emails: vec![row("a", "first"), row("a", "second")], total: 2, ..Default::default() };
-        let (landed, error) = more_loaded(&load, Ok((page, HashMap::from([("b".into(), "Account B: unavailable".into())]))));
+        let (sources, failures) = crate::unified::discover_sources(vec!["a".into(), "b".into()],
+            |login| (login == "a").then(|| Arc::new(test_client())), |login| format!("Account {login}"));
+        assert_eq!(sources.len(), 1);
+        let (landed, error) = more_loaded(&load, Ok((page, failures)));
         assert_eq!(landed, MoreLanded::Rebuild);
-        assert_eq!(error.as_deref(), Some("Account B: unavailable"));
+        assert_eq!(error.as_deref(), Some("Account b: Could not connect to this account."));
         assert!(has_email("other"));
         assert!(has_email("second"));
         assert_eq!(start_more().unwrap().unified.unwrap()["b"], 1);

@@ -186,8 +186,9 @@ fn fill(cell: &CacheCell, p: &std::path::Path) -> Snapshot {
     }
     let (mut m, untrusted) = match read { Read::Prefs(m) => (m, false), Read::Damaged => (Map::new(), false), Read::Unusable => (Map::new(), true) };
     drop_plugin_keys(&mut m);
+    let migrated = crate::shared_mail::migrate_all_folders(&mut m);
     let prefs: Snapshot = std::sync::Arc::new(m);
-    *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: false, untrusted });
+    *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted });
     prefs
 }
 
@@ -940,6 +941,7 @@ impl Settings {
             }
         }
         let (mut kept, mut dropped) = self.checked(imported);
+        crate::shared_mail::migrate_all_folders(&mut kept);
         let scope = crate::mail::folder_scope();
         for key in crate::folders::APPEARANCE_KEYS {
             if let Some(map) = kept.remove(key) {

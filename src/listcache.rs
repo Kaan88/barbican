@@ -180,6 +180,23 @@ mod tests {
     }
 
     #[test]
+    fn smart_compose_sees_list_and_body_scopes_for_the_same_login_only() {
+        let client = crate::jmap::Client::fake("https://mail.test", "own", &[], |_| unreachable!());
+        let other = crate::jmap::Client::fake("https://mail.test", "own", &[], |_| unreachable!());
+        let mut cache = ListCache::new(4, usize::MAX);
+        let filter = json!({"inMailbox":"inbox"});
+        let shared = client.scoped("shared");
+        for (n, c) in [(1, &client), (2, &shared), (4, &other)] {
+            cache.put(key(&c.account_scope(), &filter, None, true), page(n), 0);
+        }
+        let mut rows = 0;
+        cache.each_login_row(client.login_key(), |_| rows += 1);
+        assert_eq!(rows, 3);
+        assert!(crate::smart_compose::owns_cache_scope(&client.account_scope(), client.login_key()));
+        assert!(!crate::smart_compose::owns_cache_scope(&other.account_scope(), client.login_key()));
+    }
+
+    #[test]
     fn keys_tell_filters_and_accounts_apart() {
         let f = json!({"inMailbox": "inbox"});
         assert_ne!(key("a", &f, None, true), key("b", &f, None, true));

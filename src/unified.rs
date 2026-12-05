@@ -377,11 +377,24 @@ fn users() -> Vec<String> {
 
 /// Every source of the unified view (connects logins that are not yet pooled).
 pub fn sources() -> Vec<Source> {
-    let handles: Vec<_> = users().into_iter().map(|user| std::thread::spawn(move || {
-        let c = client(&user)?;
-        Some(Source { user, account: c.account.clone(), client: c, shared: false })
-    })).collect();
-    handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    discover_sources(users(), client, crate::oauth::login_label).0
+}
+
+pub(crate) fn discover_sources(users: Vec<String>, connect: fn(&str) -> Option<Arc<Client>>, label: fn(&str) -> String) -> (Vec<Source>, SourceFailures) {
+    let handles: Vec<_> = users.into_iter().map(|user| {
+        let lookup = user.clone();
+        (user, std::thread::spawn(move || connect(&lookup).filter(|c| !c.is_rejected())))
+    }).collect();
+    let (mut sources, mut failures) = (Vec::new(), HashMap::new());
+    for (user, handle) in handles {
+        if let Ok(Some(c)) = handle.join() {
+            sources.push(Source { user, account: c.account.clone(), client: c, shared: false });
+        } else {
+            let error = format!("{}: Could not connect to this account.", label(&user));
+            failures.insert(user, error);
+        }
+    }
+    (sources, failures)
 }
 
 /// Bulwark dedupeUnifiedAccounts, per account: a JMAP account reachable through several
@@ -420,7 +433,7 @@ fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Va
 
 fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Option<Vec<String>> {
     if src.shared { return None; }
-    crate::shared_mail::ids(prefs, crate::shared_mail::ALL_FOLDERS, &src.client.account_scope())
+    crate::shared_mail::all_folder_ids(prefs, &src.client.account_scope())
 }
 
 /// One page of a source's inbox (optionally narrowed by a text search).
@@ -592,8 +605,8 @@ pub fn source_errors(failures: &SourceFailures) -> String {
 pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool)
     -> Result<(Page, SourceFailures), String>
 {
-    let srcs = sources();
-    if srcs.is_empty() { return Err("No account is connected.".into()); }
+    let (srcs, mut failures) = discover_sources(users(), client, crate::oauth::login_label);
+    if srcs.is_empty() && failures.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
         let key = s.key();
         let p = pos.get(&key).copied().unwrap_or(0);
@@ -603,7 +616,7 @@ pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: 
         let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, all_mail));
         (key, name, job)
     }).collect();
-    let (mut all, mut total, mut threads, mut failures) = (vec![], 0, HashMap::new(), HashMap::new());
+    let (mut all, mut total, mut threads) = (vec![], 0, HashMap::new());
     let mut counts = HashMap::new();
     for (key, name, job) in handles {
         match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
@@ -764,6 +777,29 @@ mod tests {
         let src = Source { shared: true, ..src };
         assert_eq!(all_mail_scope(&boxes, configured_all_folders(&settings, &src)),
             Some(json!({"operator":"OR","conditions":[{"inMailbox":"inbox"}]})));
+    }
+
+    #[test]
+    fn legacy_all_mail_scope_survives_disk_load_and_backup_import() {
+        let scope = crate::settings::CacheScope::new();
+        let c = Arc::new(Client::fake("https://mail.test", "own", &[], |_| unreachable!()));
+        let old = c.state_key();
+        let new = c.account_scope();
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let src = Source { user: c.login_key().into(), client: c, account: "own".into(), shared: false };
+        let legacy = json!({(key): {(old.clone()): ["archive"]}});
+        assert_eq!(configured_all_folders(&crate::settings::Settings::with_prefs(legacy.as_object().unwrap().clone()), &src), Some(vec!["archive".into()]));
+        std::fs::write(scope.file(), legacy.to_string()).unwrap();
+        let mut prefs = crate::settings::Settings::load();
+        assert_eq!(configured_all_folders(&prefs, &src), Some(vec!["archive".into()]));
+        assert!(crate::settings::Settings::flush_checked());
+        let saved: Value = serde_json::from_slice(&std::fs::read(scope.file()).unwrap()).unwrap();
+        assert_eq!(saved[key][&new], json!(["archive"]));
+        assert!(saved[key].get(&old).is_none());
+        let backup = json!({"app":"mdmail", "settings":{(key):{(old):[]}}});
+        assert_eq!(prefs.import(&backup).unwrap(), 0);
+        assert_eq!(configured_all_folders(&prefs, &src), Some(vec![]));
+        assert_eq!(prefs.prefs[key][&new], json!([]));
     }
 
     #[test]
