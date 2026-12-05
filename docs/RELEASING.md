@@ -85,8 +85,10 @@ for a package mirror serving `<base>/<tag>/<file>`.
 - When a subsequent newer signed release is available, use **Settings → About → Check now**
   in the default profile of the Inno install. Confirm About shows the signed download is
   ready to install, then exercise the in-app install separately from the Hub install.
-  The app confirms the selected channel's current signed offer before starting setup.
-  If the feed is temporarily unreachable, the install can be retried when it is reachable.
+  Background checks save the latest verified signed offer for the selected channel.
+  Setup can start offline while that offer is valid and still matches the verified
+  download. Use **Check now** to refresh an expired offer or an older staged download
+  saved without a signed offer.
 
 ## Optional signing
 

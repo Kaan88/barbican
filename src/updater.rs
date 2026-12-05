@@ -174,12 +174,26 @@ pub fn check_fresh(m: &Manifest, now: u64, seen: Option<&Seen>) -> Result<(), St
     Ok(())
 }
 
-/// The newest manifest accepted per channel (kept beside, not inside, the downloads folder,
-/// which is deleted after an install).
-#[derive(Debug, Clone, PartialEq)]
+/// The newest verified manifest per channel, kept beside the downloads folder.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     pub version: String,
     pub published: u64,
+    // Older records still provide the replay watermark, but cannot authorize an install.
+    #[serde(default)]
+    signed_offer: Option<SignedOffer>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SignedOffer {
+    body: String,
+    signature: String,
+}
+
+impl SignedOffer {
+    fn verify(&self, key: &str, ch: &str) -> Result<Manifest, String> {
+        verify_manifest(self.body.as_bytes(), &self.signature, key, ch)
+    }
 }
 
 fn seen_file(channel: &str) -> PathBuf {
@@ -187,13 +201,14 @@ fn seen_file(channel: &str) -> PathBuf {
 }
 
 pub fn load_seen(f: &Path) -> Option<Seen> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
-    Some(Seen { version: v["version"].as_str()?.into(), published: v["published"].as_u64()? })
+    serde_json::from_slice(&std::fs::read(f).ok()?).ok()
 }
 
-fn save_seen(f: &Path, s: &Seen) {
-    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
-    let _ = std::fs::write(f, json!({"version": s.version, "published": s.published}).to_string());
+fn save_seen(f: &Path, s: &Seen) -> std::io::Result<()> {
+    if let Some(d) = f.parent() { std::fs::create_dir_all(d)?; }
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(s)?)?;
+    std::fs::rename(&tmp, f)
 }
 
 /// Only https links from a manifest are ever opened or fetched.
@@ -313,10 +328,8 @@ pub fn download_page() -> String {
     BUILT_RELEASES.unwrap_or("").to_string()
 }
 
-fn http() -> Result<reqwest::blocking::Client, String> { http_with_timeout(60) }
-
-fn http_with_timeout(seconds: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder().user_agent(format!("mdmail/{VERSION}")).timeout(std::time::Duration::from_secs(seconds))
+fn http() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder().user_agent(format!("mdmail/{VERSION}")).timeout(std::time::Duration::from_secs(60))
         .build().map_err(|e| e.to_string())
 }
 
@@ -326,15 +339,16 @@ fn fetch(c: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
     r.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string())
 }
 
-fn fetch_manifest(c: &reqwest::blocking::Client, feed: &str, key: &str, ch: &str) -> Result<Manifest, String> {
+fn fetch_manifest(c: &reqwest::blocking::Client, feed: &str, key: &str, ch: &str) -> Result<(Manifest, Seen), String> {
     let url = feed_url(feed, ch);
-    let body = fetch(c, &url)?;
-    let sig = String::from_utf8(fetch(c, &format!("{url}.sig"))?).map_err(|_| "bad signature")?;
-    let manifest = verify_manifest(&body, &sig, key, ch)?;
-    let sf = seen_file(ch);
-    check_fresh(&manifest, now_secs(), load_seen(&sf).as_ref())?;
-    save_seen(&sf, &Seen { version: manifest.version_text.clone(), published: manifest.published });
-    Ok(manifest)
+    let offer = SignedOffer {
+        body: String::from_utf8(fetch(c, &url)?).map_err(|_| "bad manifest encoding")?,
+        signature: String::from_utf8(fetch(c, &format!("{url}.sig"))?).map_err(|_| "bad signature")?,
+    };
+    let manifest = offer.verify(key, ch)?;
+    check_fresh(&manifest, now_secs(), load_seen(&seen_file(ch)).as_ref())?;
+    let seen = Seen { version: manifest.version_text.clone(), published: manifest.published, signed_offer: Some(offer) };
+    Ok((manifest, seen))
 }
 
 fn offered_asset(manifest: &Manifest, kind: Kind) -> Option<&Asset> {
@@ -395,13 +409,24 @@ fn run_check(ch: &str) {
     let Some((feed, key)) = config() else { set(Status::Off, None, None); return };
     let res = (|| -> Result<(), String> {
         let c = http()?;
-        let m = fetch_manifest(&c, &feed, &key, ch)?;
+        let (m, seen) = fetch_manifest(&c, &feed, &key, ch)?;
         let kind = current_kind();
         let dir = updates_dir();
         let asset = offered_asset(&m, kind);
-        if let Some(pending) = Pending::load() {
-            let valid = pending.matches_offer(&m, kind, asset) &&
-                sha256_file(Path::new(&pending.path)).as_deref() == Some(pending.sha256.as_str());
+        let pending = {
+            let _staging = BUSY.lock().unwrap();
+            if ch != channel() { return Ok(()); }
+            let mut pending = Pending::load();
+            if pending.as_ref().is_some_and(|p| !p.matches_offer(&m, kind, asset)) {
+                pending.take().unwrap().discard();
+            }
+            // Record even an offer without an installable asset. It can revoke an
+            // older approval, including if the app exits before the next download.
+            save_seen(&seen_file(ch), &seen).map_err(|e| e.to_string())?;
+            pending
+        };
+        if let Some(pending) = pending {
+            let valid = pending.hash_matches(sha256_file);
             let _staging = BUSY.lock().unwrap();
             if ch != channel() { return Ok(()); }
             if valid && Pending::load().as_ref() == Some(&pending) {
@@ -438,7 +463,17 @@ fn run_check(ch: &str) {
         Ok(())
     })();
     if ch == channel() {
-        if let Err(e) = res { set(Status::Error(e), None, None); }
+        if let Err(e) = res {
+            let ready = Pending::load().filter(|p| p.eligible(VERSION, ch)
+                && matches_cached_offer(p, ch) && p.hash_matches(sha256_file));
+            let _staging = BUSY.lock().unwrap();
+            if ch != channel() { return; }
+            if let Some(p) = ready.filter(|p| Pending::load().as_ref() == Some(p)) {
+                set(Status::Ready, Some(&p.version), None);
+            } else {
+                set(Status::Error(e), None, None);
+            }
+        }
     }
 }
 
@@ -552,6 +587,10 @@ impl Pending {
             && pending_path_ok(path, &updates_dir(), &self.kind)
     }
 
+    fn hash_matches(&self, hash_now: impl FnOnce(&Path) -> Option<String>) -> bool {
+        hash_now(Path::new(&self.path)).as_deref() == Some(self.sha256.as_str())
+    }
+
     fn discard(&self) {
         let _ = std::fs::remove_file(Self::file());
         let path = Path::new(&self.path);
@@ -571,27 +610,30 @@ pub enum StartAction {
 
 fn start_action(
     p: Option<&Pending>, current: &str, ch: &str,
-    offered: impl FnOnce(&Pending) -> Result<bool, String>,
+    offered: impl FnOnce(&Pending) -> bool,
     hash_now: impl FnOnce(&Path) -> Option<String>,
-) -> Result<StartAction, String> {
-    let Some(p) = p else { return Ok(StartAction::Nothing) };
-    if !p.eligible(current, ch) { return Ok(StartAction::Discard); }
-    if !p.approved { return Ok(StartAction::Nothing); }
-    if !offered(p)? || hash_now(Path::new(&p.path)).as_deref() != Some(p.sha256.as_str()) {
-        return Ok(StartAction::Discard);
-    }
-    Ok(StartAction::Install)
+) -> StartAction {
+    let Some(p) = p else { return StartAction::Nothing };
+    if !p.eligible(current, ch) { return StartAction::Discard; }
+    if !p.approved { return StartAction::Nothing; }
+    if !offered(p) || !p.hash_matches(hash_now) { return StartAction::Discard; }
+    StartAction::Install
 }
 
-fn install_action(p: Option<&Pending>, ch: &str) -> Result<StartAction, String> {
-    start_action(p, VERSION, ch, |pending| {
-        let (feed, key) = config().ok_or("Update feed is unavailable.")?;
-        // Before starting setup, confirm the current signed offer. Bound the wait for
-        // this explicit install, including a previously approved one at startup.
-        let m = fetch_manifest(&http_with_timeout(5)?, &feed, &key, ch)?;
-        let kind = current_kind();
-        Ok(pending.matches_offer(&m, kind, offered_asset(&m, kind)))
-    }, sha256_file)
+fn matches_cached_offer(pending: &Pending, ch: &str) -> bool {
+    let Some((_, key)) = config() else { return false };
+    let Some(seen) = load_seen(&seen_file(ch)) else { return false };
+    let Some(m) = seen.signed_offer.as_ref().and_then(|offer| offer.verify(&key, ch).ok()) else { return false };
+    // The cached signature remains valid offline, subject to the same expiry and
+    // replay rules as a freshly fetched manifest.
+    let kind = current_kind();
+    m.version_text == seen.version && m.published == seen.published &&
+        check_fresh(&m, now_secs(), Some(&seen)).is_ok() &&
+        pending.matches_offer(&m, kind, offered_asset(&m, kind))
+}
+
+fn install_action(p: Option<&Pending>, ch: &str) -> StartAction {
+    start_action(p, VERSION, ch, |pending| matches_cached_offer(pending, ch), sha256_file)
 }
 
 /// Only the default profile updates the program: a test, automation or dev profile shares the
@@ -611,9 +653,11 @@ pub fn approve_next_start() -> Result<(), String> {
     let busy = BUSY.lock().unwrap();
     if *busy { return Err("An update check is still running.".into()); }
     let mut p = Pending::load().ok_or("No update is waiting.")?;
-    if !p.eligible(VERSION, channel()) {
+    let ch = channel();
+    if !p.eligible(VERSION, ch) || !matches_cached_offer(&p, ch) {
         p.discard();
-        return Err("The downloaded update is for another channel or version. Check again.".into());
+        set(Status::Idle, Some(""), Some(""));
+        return Err("The downloaded update no longer matches the verified offer. Check again.".into());
     }
     p.approved = true;
     p.save()
@@ -622,21 +666,24 @@ pub fn approve_next_start() -> Result<(), String> {
 /// Called first thing in main(): an approved update installs now and mdmail exits (the
 /// installer starts it again). Returns true when the caller should exit.
 pub fn on_start() -> bool {
+    on_start_with(launch_pending)
+}
+
+fn on_start_with(launch: impl FnOnce(Pending) -> Result<(), String>) -> bool {
     let p = Pending::load();
     match install_action(p.as_ref(), channel()) {
-        Ok(StartAction::Nothing) => {
+        StartAction::Nothing => {
             if let Some(p) = p { set(Status::Ready, Some(&p.version), None); }
             false
         }
-        Ok(StartAction::Discard) => {
+        StartAction::Discard => {
             if let Some(p) = p { p.discard(); }
             false
         }
-        Err(e) => { set(Status::Error(e), None, None); false }
-        Ok(StartAction::Install) => {
+        StartAction::Install => {
             let p = p.unwrap();
             let version = p.version.clone();
-            match launch_pending(p) {
+            match launch(p) {
                 Ok(()) => true,
                 Err(e) if e == SETUP_RUNNING => { set(Status::Ready, Some(&version), None); false }
                 Err(e) => { set(Status::Error(e), None, None); false }
@@ -648,16 +695,20 @@ pub fn on_start() -> bool {
 /// "Restart now": install the verified download and quit.
 pub fn install_now() -> Result<(), String> {
     if !enabled() { return Err(NOT_THIS_PROFILE.into()); }
+    install_now_with(launch_pending)
+}
+
+fn install_now_with(launch: impl FnOnce(Pending) -> Result<(), String>) -> Result<(), String> {
     let busy = BUSY.lock().unwrap();
     if *busy { return Err("An update check is still running.".into()); }
     let mut p = Pending::load().ok_or("No update is waiting.")?;
     p.approved = true;
-    if install_action(Some(&p), channel())? != StartAction::Install {
+    if install_action(Some(&p), channel()) != StartAction::Install {
         p.discard();
         set(Status::Idle, Some(""), Some(""));
         return Err("The downloaded update no longer matches the current offer. Check again.".into());
     }
-    launch_pending(p)
+    launch(p)
 }
 
 const SETUP_RUNNING: &str = "mdmail Setup is already running. Try again after it finishes.";
@@ -941,17 +992,17 @@ mod tests {
             sha256: "abc".into(), kind: "Msi".into(), approved: true,
         };
         let good = |_: &Path| Some("abc".to_string());
-        let offered = |_: &Pending| Ok(true);
-        let action = |p: &Pending| start_action(Some(p), "1.0.0", "stable", offered, good).unwrap();
+        let offered = |_: &Pending| true;
+        let action = |p: &Pending| start_action(Some(p), "1.0.0", "stable", offered, good);
         assert_eq!(action(&approved), StartAction::Install);
         let prerelease = Pending { version: "9.0.0-beta.1".into(), channel: "beta".into(), ..approved.clone() };
         assert_eq!(action(&prerelease), StartAction::Discard);
         assert_eq!(action(&Pending { channel: "stable".into(), ..prerelease }), StartAction::Discard);
         assert_eq!(action(&Pending { channel: String::new(), ..approved.clone() }), StartAction::Discard);
-        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", |_| Ok(false), |_| panic!("no offered package")).unwrap(), StartAction::Discard);
-        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", offered, |_| Some("zzz".into())).unwrap(), StartAction::Discard);
-        assert_eq!(start_action(Some(&approved), "9.0.0", "stable", offered, good).unwrap(), StartAction::Discard);
-        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", offered, |_| None).unwrap(), StartAction::Discard);
+        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", |_| false, |_| panic!("no offered package")), StartAction::Discard);
+        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", offered, |_| Some("zzz".into())), StartAction::Discard);
+        assert_eq!(start_action(Some(&approved), "9.0.0", "stable", offered, good), StartAction::Discard);
+        assert_eq!(start_action(Some(&approved), "1.0.0", "stable", offered, |_| None), StartAction::Discard);
     }
 
     #[test]
@@ -962,8 +1013,8 @@ mod tests {
         };
         for pending in [None, Some(&p)] {
             let action = start_action(pending, "1.0.0", "stable",
-                |_| panic!("startup tried to fetch the feed"), |_| panic!("startup tried to hash the package"));
-            assert_eq!(action, Ok(StartAction::Nothing));
+                |_| panic!("startup tried to read the cached offer"), |_| panic!("startup tried to hash the package"));
+            assert_eq!(action, StartAction::Nothing);
         }
     }
 
@@ -1054,14 +1105,16 @@ mod tests {
         assert!(check_fresh(&m("2.0.0", 100, 1000), 500, None).is_ok());
         assert!(check_fresh(&m("2.0.0", 100, 1000), 1001, None).is_err());
         assert!(check_fresh(&m("2.0.0", 100, 0), 500, None).is_err());
-        let seen = Seen { version: "2.1.0".into(), published: 200 };
+        let seen = Seen { version: "2.1.0".into(), published: 200, signed_offer: None };
         // an older but validly signed manifest is a replay
         assert!(check_fresh(&m("2.0.0", 300, 1000), 500, Some(&seen)).is_err());
         assert!(check_fresh(&m("2.1.0", 150, 1000), 500, Some(&seen)).is_err());
         assert!(check_fresh(&m("2.1.0", 200, 1000), 500, Some(&seen)).is_ok());
         assert!(check_fresh(&m("2.2.0", 250, 1000), 500, Some(&seen)).is_ok());
         let f = std::env::temp_dir().join(format!("mdmail-seen-{}.json", std::process::id()));
-        save_seen(&f, &seen);
+        std::fs::write(&f, br#"{"version":"2.1.0","published":200}"#).unwrap();
+        assert_eq!(load_seen(&f), Some(seen.clone()));
+        save_seen(&f, &seen).unwrap();
         assert_eq!(load_seen(&f), Some(seen));
         let _ = std::fs::remove_file(&f);
     }
