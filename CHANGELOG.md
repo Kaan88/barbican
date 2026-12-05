@@ -16,8 +16,11 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Select messages from their avatars, use row shortcuts and pins, and undo mail actions from the toast or keyboard.
 - Manage folders with pinning, muting, subscriptions, icons, counters, standard roles, nesting, import and export.
 - Manage tags in Settings, including colours and nested tags; optionally show them as a sidebar tree.
+- Drag messages onto folders or tags, and drag folders to reorder or nest them.
 - Copy messages between accounts, with progress and cancellation; All inboxes actions use the owning account.
+- Shared mailboxes appear in the sidebar, with errors shown per account.
 - Search across Mail, Contacts, Calendar and Files with Ctrl+K, and see search matches highlighted in mail.
+- Ctrl+K opens the command palette, ? opens the shortcuts sheet, and Ctrl+Shift+G forwards mail.
 - Open message source, forward or export as EML, save to Files, create sender rules, block senders, or add them to Contacts.
 - Report phishing with Undo; reported messages keep links disabled.
 - Use context menus for links, addresses, pictures, selections and individual conversation messages.
@@ -27,6 +30,7 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Choose WebView2 or plain text for mail; the former light renderer has been removed.
 - Trash and Spam retention can delete old mail after you enable it for each account.
 - Mailto links open a draft in the running app or start mdmail.
+- Ctrl+Z in a text field never undoes mail actions; Undo Send retries in the correct account.
 - Printing has been removed.
 
 ### Composer
@@ -39,6 +43,7 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Set message priority and classification, and schedule sending for a custom date and time.
 - Accept locally learned greeting and sign-off suggestions with Tab.
 - Use a sub-address from the From menu, with recent tags and recipient-domain suggestions.
+- Email templates, including template editing, placeholder fill and Save as template, have been removed.
 - Drop Explorer files onto Mail to attach them or start a draft.
 - Reply all excludes your own and configured other addresses; replies to your sent mail address the original recipients.
 - Sending after an unconfirmed send asks before creating another copy, and interrupted sends and saves can be recovered or retried.
@@ -52,6 +57,7 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Configure AI services, models and instructions in Settings, or open quick service and effort controls from the assistant.
 - Use composer writing help to draft, rewrite or translate selected text, with Undo and signature protection.
 - Review sensitive actions before approval, including sending, deleting, folder changes, filters and saved memory.
+- Raw JMAP is read-only; named tools request approval for moves, reassignments and deletions, and opening mail from chat leaves read receipts to you.
 - Assistant links use mail's phishing checks and ask before opening unverifiable destinations; configured AI keys are redacted and protected from sends.
 - Screen readers can navigate the transcript and review approvals; focused prompts and selections are preserved while streaming.
 
@@ -81,22 +87,25 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Account storage now uses separate login IDs: sign in again; previous account files remain in a dated local backup.
 - Manage saved accounts, including removing a broken login without connecting to its server.
 - Add, edit and remove sending addresses, choose a primary identity, and configure Reply-to, Bcc and signatures.
+- Identity Bcc is an extra send recipient, omitted from drafts and the Sent Bcc line and never added twice.
 - Configure formatted HTML signatures and identify other addresses to exclude from replies.
 - On supported Stalwart servers, manage passwords, two-step sign-in, app passwords, API keys, encryption at rest and masked addresses.
 - Create, edit, reorder and preview mail rules; configure out-of-office replies, forwarding and reply templates.
 - Sync supported settings through your account, with device and security preferences kept local.
+- Sync excludes sign-ins, trusted senders, remote content, read receipts, warnings, desktop and assistant settings, and window state; it is limited to 20 KB and resets synced settings at last sign-out.
 - Choose themes, accent colour, corners, menu shadows, text size, density, date and time formats, and notification tones.
+- Five notification tones map to Windows sounds; there is no preview, and the selected tone plays on the next notification.
 - Use the notification centre for mail, reminders and notices, with Do not disturb, history and mark-read controls.
 - Configure mail reading, reply, folder, calendar and file preferences, desktop notifications and mailto registration.
 - Refresh cached data from About to reload server data and clear cached pictures and message bodies.
-- Use the Stalwart admin dashboard and server actions with an account-specific admin API key.
+- Use the Stalwart admin dashboard with a key scoped to server and account; keys saved by earlier versions must be re-entered.
 - Plugins, app lock, and controls for sharing mail folders, calendars and address books have been removed.
 
 ### Updates/packaging
 
 - Barbican is now mdmail, with a new name, icon, colours, executable and installation paths.
 - Installing over Barbican replaces its executable; re-enable start at login and mailto registration in Settings.
-- Local Barbican settings, sign-ins and data are not automatically moved to mdmail; server-synced settings remain available.
+- Local Barbican settings, including device preferences, sign-ins and data are not automatically moved to mdmail; server-synced settings remain available.
 - On the default profile, automatic signed update checks run at startup and every four hours when enabled.
 - Settings > About can install a verified update now or at the next start; installation waits if mdmail Setup is already running.
 
@@ -112,6 +121,9 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - One-line text fields support selection, editing menus and Undo/Redo; icon buttons show accessible tooltips.
 - Files supports list and grid views, thumbnails, search, sorting, previews, ZIP downloads, multi-select actions, upload conflict choices and Undo.
 - Files previews follow mail link protections, show download progress and can be navigated with the keyboard.
+- Files previews PDFs in-app with WebView2; image, PDF and EML previews are limited to 50 MiB, text to 20 MiB and HTML to 5 MiB, with 256 KiB shown for text.
+- Files offers Show hidden files; Get public link has been removed.
+- Saved EML names include date, sender, recipient and subject and follow Downloads filename rules; After export can archive or delete the message.
 - Mail, Calendar, Contacts and Files refresh changes from the server and preserve data when connections or saves fail.
 
 ## 0.2.1 — 2026-11-24
