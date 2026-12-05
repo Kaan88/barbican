@@ -89,8 +89,9 @@ impl Conversation {
             ctx.mail.memories().unwrap_or_default()
         } else { Vec::new() };
         let with_memory = if notes.is_empty() { turn.clone() } else {
-            emit(AnswerEvent::MailContext(tools::MailSources { unresolved: true, ..Default::default() }));
             let notes: Vec<_> = notes.iter().map(|note| redactor.outgoing(note)).collect();
+            let urls = notes.iter().flat_map(|note| tools::mail_observer::urls(note)).collect();
+            emit(AnswerEvent::MailContext(tools::MailSources { urls, ..Default::default() }));
             let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
             format!("Notes saved for this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
         };

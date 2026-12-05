@@ -23,8 +23,32 @@ impl Shell {
                     "reset" => self.ai_click(cx, Hit::Reset),
                     "passage-blocked" => {
                         let Some(row) = self.reader.guard.current().map(str::to_owned) else { return "error reader unavailable".into(); };
-                        let message = self.rx.msg.as_deref().cloned();
-                        self.ai_passage(cx, row, message, "Highlighted text", true, prompts::PassageAsk::Ask);
+                        let mut message = self.rx.msg.as_deref().cloned();
+                        if let Some(message) = &mut message { message["keywords"]["$phishing"] = json!(true); }
+                        self.ai_passage(cx, row, message, "Highlighted text", prompts::PassageAsk::Ask);
+                    }
+                    "unverifiable-url" => {
+                        self.ai.event(AnswerEvent::MailContext(tools::MailSources {
+                            urls: tools::mail_observer::urls("Calendar location https://example.test/policy"),
+                            ..Default::default()
+                        }));
+                    }
+                    "cancel-check-web" => {
+                        let token = self.ai.view.begin_link_check(cx.now());
+                        self.web_event(cx, crate::ui::webview::WebEvent::Input);
+                        if self.ai.view.finish_link_check(&token, cx.now()).is_some() { return "error stale link check".into(); }
+                    }
+                    "cancel-check-list" => {
+                        let token = self.ai.view.begin_link_check(cx.now());
+                        self.event(cx, Event::Press { x: 150.0, y: 150.0, button: Button::Left, clicks: 1 });
+                        self.event(cx, Event::Release { x: 150.0, y: 150.0, button: Button::Left });
+                        if self.ai.view.finish_link_check(&token, cx.now()).is_some() { return "error stale link check".into(); }
+                    }
+                    "confirm-url" => {
+                        let Some(rect) = self.ai.view.rect(Hit::ConfirmLink) else { return "error no URL confirmation".into(); };
+                        let (x, y) = (rect.cx(), rect.cy());
+                        self.event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
+                        self.event(cx, Event::Release { x, y, button: Button::Left });
                     }
                     "configure-key" => {
                         self.ai.log.set_redactor(ai::redact::Redactor::new(["preview-key-alpha-2026"]));
@@ -94,6 +118,7 @@ impl Shell {
                     "anchor_held": self.ai.view.demo_anchor.is_some_and(|(row, old)| row == index && (old - offset).abs() <= 0.5),
                     "approval": self.ai.log.pending.is_some(), "link": self.rx.links.last(), "names": names,
                     "link_count": self.rx.links.len(),
+                    "confirm_url": self.ai.view.link_confirmation.as_ref().map(|(_, _, url)| url),
                     "status": self.status,
                     "sources": self.ai.log.sources.members.len(),
                     "a11y_masked": nodes.iter().any(|(_, node)| node.value().is_some_and(|value| value.contains("[redacted key]"))),

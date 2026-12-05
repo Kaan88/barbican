@@ -198,13 +198,14 @@ impl Shell {
 
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
+        if ev.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if self.account_transition_active() && matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_)) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
             && (self.rx.covered || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
         match ev {
-            WebEvent::FileNavigationFailed(_) => {}
+            WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
@@ -291,7 +292,7 @@ impl Shell {
 
     pub(super) fn follow_assistant_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, off: bool) {
         self.follow_link_with(cx, url, off);
-        if off { self.status = "Links are off because this chat read flagged or unverifiable mail.".into(); }
+        if off { self.status = "Links are off because this chat read flagged mail.".into(); }
     }
 
     /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
@@ -448,6 +449,7 @@ impl Shell {
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
         self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
+        self.ai_note_thread_policy(id, &thread);
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(false, &m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
@@ -652,29 +654,31 @@ impl Shell {
         }
     }
 
-    /// "Load full message": the body again, its links kept off when they were.
+    /// "Load full message": use the link policy from the refetched body.
     fn load_full(&mut self, _cx: &mut Cx<'_, Msg>, id: &str) {
         if !matches!(self.session, Session::Live { .. }) { return; }
         // the message's own login and account (`row_client`): its id means nothing in another
         let Some(c) = self.reader_client() else { return };
         let (id, m) = (id.to_string(), self.rx.msg.clone().unwrap_or_default());
+        let generation = app::session_gen();
         let source = self.ai_link_refetch_origin(&id);
         crate::reader::set_banner_step(&id, Banner::FullBody, Step::Busy);
         std::thread::spawn(move || {
             let res = crate::reader::fetch_full_body(&c, &id, &m);
             post::hop(move |sh, cx| {
                 if let Ok((full, _)) = &res { sh.ai_note_link_refetch(source, full); }
-                if !sh.reader.guard.is_open(&id) { return; }
+                if !app::is_current(generation) || !sh.reader.guard.is_open(&id)
+                    || !sh.reader_client().is_some_and(|current| full_body_owner(&c, &id, &current,
+                        sh.reader.guard.current().unwrap_or_default())) { return; }
                 match res {
                     Ok((full, prepared)) => {
                         crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
                         // only the body is replaced: the thread, the banners and their steps stay
                         let allow = crate::current_state().is_some_and(|s| s.2);
-                        let carried = crate::current_state().is_some_and(|s| s.3);
                         let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
                         let has_html = prepared.html.is_some();
                         let full = Arc::new(full);
-                        crate::set_current(Some(crate::reader::full_body_current(prepared, &full, allow, carried)), Some((full.clone(), atts)));
+                        crate::set_current(Some(crate::reader::full_body_current(prepared, &full, allow, false)), Some((full.clone(), atts)));
                         if !sh.reader.source_mode {
                             sh.reader.set_message_text(&full);
                             sh.reader.html = has_html && sh.web_ok(cx);
@@ -991,7 +995,9 @@ impl Shell {
 
     /// The header follows the message's state even while the list owns command targeting.
     pub(super) fn refresh_retained_header(&mut self) {
-        let Some(m) = self.reader.guard.current().and_then(mail::email) else { return; };
+        let Some(row) = self.reader.guard.current().map(str::to_owned) else { return; };
+        let Some(m) = mail::email(&row) else { return; };
+        self.ai_note_link_policy(&row, crate::assistant::tools::mail::message_links_off(&m));
         if let Some(h) = self.reader.head.as_mut() {
             h.flagged = m["keywords"]["$flagged"] == true;
             h.tags = rp::tag_chips(&m);
@@ -2536,4 +2542,20 @@ pub(super) fn demo_eml(m: &Value) -> String {
     let one = |v: &str| v.replace(['\r', '\n'], " ");
     format!("From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
         one(&addrs("from")), one(&addrs("to")), one(m["subject"].as_str().unwrap_or("")), one(m["receivedAt"].as_str().unwrap_or("")), text.replace("\r\n", "\n").replace('\n', "\r\n"))
+}
+
+/// A row string alone cannot identify an open message after an account switch.
+fn full_body_owner(start: &jmap::Client, original: &str, current: &jmap::Client, shown: &str) -> bool {
+    start.login_key() == current.login_key() && start.account == current.account
+        && crate::unified::real_id(original) == crate::unified::real_id(shown)
+}
+#[cfg(test)]
+#[test]
+fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
+    let a = jmap::Client::fake("https://first-reader.test", "a", &[], |_| unreachable!());
+    let b = a.scoped("b");
+    let other = jmap::Client::fake("https://second-reader.test", "a", &[], |_| unreachable!());
+    assert!(full_body_owner(&a, "same-id", &a, "same-id"));
+    assert!(!full_body_owner(&a, "same-id", &b, "same-id"));
+    assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
 }

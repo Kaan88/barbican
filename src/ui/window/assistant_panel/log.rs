@@ -103,7 +103,7 @@ pub(super) struct Entry {
 }
 
 pub(super) struct Log {
-    pub id: Arc<()>,
+    pub id: Arc<()>, pub(super) chat_id: Arc<()>,
     pub(super) redactor: Redactor,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
@@ -123,7 +123,7 @@ impl Default for Log {
         let mut feed = Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0);
         feed.set_unstick_on_any_user_scroll(true);
         Self {
-            id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
+            id: Arc::new(()), chat_id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
             streaming: None, pending: None, dirty: None, undo_mail: Default::default(), undo_attempts: Default::default(),
             feed, layouts: Default::default(), sources: Default::default(), redactions: 0, accessibility_revision: 0,
         }

@@ -249,7 +249,7 @@ impl Shell {
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
         let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), &self.rec_account());
-        if p["sourceLinksOff"] == true { compose::keep_source_links_off(); }
+        compose::assistant_origins(serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default());
         let str_ = |k| p[k].as_str().unwrap_or_default().to_owned();
         opening.to = str_("to");
         opening.cc = str_("cc");
@@ -468,6 +468,11 @@ impl Shell {
             _ => None,
         };
         let (o, _) = compose::start_draft(m);
+        if let (Session::Live { client }, Some(id)) = (&self.session, m["id"].as_str()) {
+            let key = crate::assistant::tools::mail::MessageId { login: client.login_key().into(),
+                account: account.unwrap_or(&client.account).into(), id: id.into() };
+            compose::assistant_origins(crate::assistant::draft_origins::for_draft(&key).unwrap_or_default());
+        }
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
             if let Some(scope) = scope {

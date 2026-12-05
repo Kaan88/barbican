@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod mail_observer;
 pub mod mail;
 mod folders;
 mod contacts;
@@ -127,6 +128,7 @@ pub struct Ctx {
     run: Arc<RunState>,
     workers: Arc<Workers>,
     mail_reads: Arc<Mutex<MailSources>>,
+    mail_blobs: Arc<Mutex<mail_observer::Blobs>>,
     #[cfg(test)]
     pub(super) tasks_override: Option<bool>,
 }
@@ -211,6 +213,7 @@ impl Ctx {
             run: Arc::new(RunState::default()),
             workers: Workers::global(),
             mail_reads: Default::default(),
+            mail_blobs: Default::default(),
             #[cfg(test)]
             tasks_override: None,
         }
@@ -223,7 +226,7 @@ impl Ctx {
     }
 
     fn record_mail_read(&self, sources: MailSources) {
-        if !sources.unresolved && sources.messages.is_empty() && sources.ids.is_empty() { return; }
+        if sources.urls.is_empty() && sources.messages.is_empty() && sources.ids.is_empty() { return; }
         self.host.mail_prepared(sources.clone());
         self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).merge(sources);
     }
@@ -284,7 +287,6 @@ pub trait Host: Send + Sync + 'static {
     fn refuse(&self, message: &str) {}
     /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
-    fn source_links_flagged(&self, message: &mail::MessageId) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -361,37 +363,17 @@ pub(crate) type MailVerdict = (mail::MessageId, Option<bool>);
 pub struct MailSources {
     pub(crate) messages: Vec<MailVerdict>,
     pub(crate) ids: Vec<mail::MessageId>,
-    pub(crate) unresolved: bool,
+    pub(crate) urls: std::collections::HashSet<String>,
 }
 
 impl MailSources {
     fn merge(&mut self, other: Self) {
-        self.unresolved |= other.unresolved;
+        self.urls.extend(other.urls);
         self.messages.extend(other.messages);
         self.ids.extend(other.ids);
+        let mut seen: std::collections::HashSet<_> = self.messages.iter().map(|(id, _)| id.clone()).collect();
+        self.ids.retain(|id| seen.insert(id.clone()));
     }
-}
-
-fn unverifiable_record_links(method: &str, result: &Value) -> bool {
-    fn has_url(text: &str) -> bool {
-        ["https:", "http:", "mailto:"].iter().any(|scheme| {
-            text.as_bytes().windows(scheme.len()).any(|bytes| bytes.eq_ignore_ascii_case(scheme.as_bytes()))
-        })
-    }
-
-    fn scan(value: &Value) -> bool {
-        match value {
-            Value::String(text) => has_url(text),
-            Value::Array(items) => items.iter().any(scan),
-            Value::Object(fields) => fields.iter().any(|(name, value)| has_url(name) || scan(value)),
-            _ => false,
-        }
-    }
-
-    method.split_once('/').is_some_and(|(kind, verb)| {
-        let object = kind.rsplit([':', '.']).next().unwrap_or(kind);
-        verb.eq_ignore_ascii_case("get") && ["CalendarEvent", "ContactCard"].iter().any(|name| object.eq_ignore_ascii_case(name))
-    }) && scan(&result["list"])
 }
 
 /// A tool's answer for the model and its accompanying transcript data.
@@ -719,16 +701,27 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
 }
 
 /// Recheck every source for one user activation. Only this activation can use the result.
-pub(crate) fn check_link_sources(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>) -> MailSources {
+pub(crate) fn check_link_sources(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>, cancel: Cancel) -> MailSources {
     struct LinkCheck;
     impl Host for LinkCheck {
         fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { false }
     }
-    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck), mail, Cancel::new());
+    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck), mail, cancel);
     let unavailable = MailSources { messages: messages.iter().cloned().map(|id| (id, None)).collect(), ..Default::default() };
-    match wait_for_work(&ctx, Some(4000), move |ctx| mail::link_verdicts(ctx, messages)) {
-        Ok(Wait::Done(verdicts, _)) => verdicts,
-        _ => unavailable,
+    match wait_for_work(&ctx, Some(4000), move |ctx| {
+        let mut messages = messages;
+        let count = messages.len();
+        crate::assistant::draft_origins::expand(&mut messages)?;
+        ctx.record_mail_read(MailSources { ids: messages[count..].to_vec(), ..Default::default() });
+        Ok::<_, std::io::Error>(mail::link_verdicts(ctx, messages))
+    }) {
+        Ok(Wait::Done(Ok(verdicts), _)) => verdicts,
+        _ => {
+            let mut partial = ctx.take_mail_reads();
+            let reported: std::collections::HashSet<_> = partial.messages.iter().map(|(id, _)| id.clone()).collect();
+            partial.messages.extend(unavailable.messages.into_iter().filter(|(id, _)| !reported.contains(id)));
+            partial
+        }
     }
 }
 

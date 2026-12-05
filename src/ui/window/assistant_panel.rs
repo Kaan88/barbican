@@ -25,7 +25,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, OpenAiSettings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
+    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose, ConfirmLink, CancelLink,
 }
 
 impl Hit {
@@ -102,66 +102,59 @@ struct Passage {
     text: String,
     message: Option<Arc<Value>>,
     identity: Option<MessageId>,
-    links_off: bool,
 }
 
 #[derive(Default)]
 struct LinkSources {
-    members: HashMap<MessageId, Option<bool>>,
-    observed_blocked: std::collections::HashSet<MessageId>,
+    members: std::collections::HashSet<MessageId>,
     flagged: std::collections::HashSet<MessageId>,
-    unresolved: bool,
+    urls: std::collections::HashSet<String>,
 }
 
 fn combine_policy(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     a.into_iter().chain(b).reduce(|a, b| a || b)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkDecision { Open, Confirm, Flagged, Unavailable }
+
 impl LinkSources {
+    fn disposition(&self, href: &str, check_failed: bool, confirmed: bool) -> LinkDecision {
+        if self.blocked() { return LinkDecision::Flagged; }
+        if check_failed { return LinkDecision::Unavailable; }
+        if !confirmed && self.urls.contains(&tools::mail_observer::url_key(href)) {
+            return LinkDecision::Confirm;
+        }
+        LinkDecision::Open
+    }
     fn track(&mut self, identity: MessageId) {
-        let blocked = self.observed_blocked.contains(&identity);
-        self.members.entry(identity).or_insert(blocked.then_some(true));
+        self.members.insert(identity);
     }
 
     fn observe(&mut self, identity: MessageId, verdict: Option<bool>) {
-        if verdict == Some(true) { self.flagged.insert(identity.clone()); }
-        let blocked = verdict != Some(false);
-        if let Some(old) = self.members.get_mut(&identity) {
-            *old = combine_policy(*old, Some(blocked));
-        } else if blocked {
-            self.observed_blocked.insert(identity);
-        }
+        if verdict != Some(true) { return; }
+        self.flagged.insert(identity);
     }
-
     fn record(&mut self, identity: MessageId, verdict: Option<bool>) {
         self.track(identity.clone());
         self.observe(identity, verdict);
     }
 
     fn merge(&mut self, sources: tools::MailSources) {
-        self.unresolved |= sources.unresolved;
+        self.urls.extend(sources.urls);
         for identity in sources.ids { self.track(identity); }
         for (identity, verdict) in sources.messages { self.record(identity, verdict); }
     }
 
     fn blocked(&self) -> bool {
-        self.unresolved || self.members.values().any(|verdict| *verdict != Some(false))
-    }
-
-    fn draft_original(&mut self, id: MessageId, message: Result<Value, String>) -> Result<Value, String> {
-        self.record(id.clone(), message.as_ref().ok().and_then(message_links_off));
-        message.map(|mut message| {
-            if self.flagged.contains(&id) {
-                if !message["keywords"].is_object() { message["keywords"] = json!({}); }
-                message["keywords"]["$phishing"] = json!(true);
-            }
-            message
-        })
+        !self.members.is_disjoint(&self.flagged)
     }
 
     fn finish_check(&mut self, checked: tools::MailSources) -> bool {
-        let complete = checked.messages.len() == self.members.len()
-            && checked.messages.iter().all(|(identity, _)| self.members.contains_key(identity));
+        let clean: std::collections::HashSet<_> = checked.messages.iter()
+            .filter_map(|(id, verdict)| (*verdict == Some(false)).then_some(id)).collect();
+        let complete = self.members.iter().chain(&checked.ids).all(|id| clean.contains(id))
+            && checked.messages.iter().all(|(_, verdict)| *verdict == Some(false));
         self.merge(checked);
         !complete || self.blocked()
     }
@@ -303,6 +296,12 @@ impl Panel {
         self.prompt.set_text("");
         self.view.clear_log(&mut self.log);
         self.view.focus = Some(Hit::Prompt);
+    }
+
+    fn accept_chat_observations(&mut self, chat: &Arc<()>, sources: tools::MailSources) -> bool {
+        if !Arc::ptr_eq(&self.log.chat_id, chat) { return false; }
+        self.log.sources.merge(sources);
+        true
     }
 
     fn record_transfer(&mut self, log_id: &Arc<()>, change: tools::mail::MailChange, mail: Arc<AppMail>) -> bool {
@@ -516,6 +515,7 @@ struct UiHost {
     login: String,
     events: Arc<std::sync::Mutex<Vec<AnswerEvent>>>,
     log_id: Arc<()>,
+    chat_id: Arc<()>,
     undo_source: Option<Arc<AppMail>>,
 }
 
@@ -586,22 +586,17 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
     (event, opts.always.then_some(rx))
 }
 
+fn post_chat_observations(chat: Arc<()>, generation: u64, sources: tools::MailSources) {
+    post::hop(move |shell, _| {
+        if app::is_current(generation) { shell.ai.accept_chat_observations(&chat, sources); }
+    });
+}
+
 impl tools::Host for UiHost {
     fn refuse(&self, message: &str) { self.emit(AnswerEvent::Error(message.into())); }
 
     fn mail_prepared(&self, sources: tools::MailSources) {
-        let chat = self.log_id.clone();
-        let generation = self.generation;
-        post::hop(move |shell, _| {
-            if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.id, &chat) {
-                shell.ai.log.sources.merge(sources);
-            }
-        });
-    }
-
-    fn source_links_flagged(&self, message: &MessageId) -> bool {
-        let message = message.clone();
-        self.on_window(move |shell, _| Ok(shell.ai.log.sources.flagged.contains(&message))).unwrap_or(false)
+        post_chat_observations(self.chat_id.clone(), self.generation, sources);
     }
 
     fn mail_changed(&self, change: tools::mail::MailChange) {
@@ -854,7 +849,7 @@ impl Shell {
     }
 
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
-        text: &str, links_off: bool, action: prompts::PassageAsk) {
+        text: &str, action: prompts::PassageAsk) {
         let Some(reader) = self.reader.guard.current().map(str::to_owned) else { return; };
         if !self.ai_input_visible(cx) { self.ai_open(cx); }
         if self.frame(cx).assistant.w <= 0.0 { return; }
@@ -864,7 +859,7 @@ impl Shell {
         self.ai.set_passage(Passage {
             reader_row: reader, source_row: source, subject, message: message.map(Arc::new),
             text: ai::redact::safe_prefix(&self.ai.log.safe_text(text), context::MAX_PASSAGE).to_owned(),
-            identity, links_off,
+            identity,
         });
         self.ai_focus_pane(cx);
         if let Some(prompt) = prompts::passage_prompt(action, &self.ai.settings) {
@@ -986,13 +981,22 @@ impl Shell {
         row_identity(row, sources).map(|(identity, _)| identity)
     }
 
-    fn ai_message_policy(&self, row: &str) -> (Option<bool>, bool) {
+    fn ai_message_policy(&self, row: &str) -> Option<bool> {
         let on_reader = self.rx.shown_row.as_deref() == Some(row) && self.reader.guard.current() == Some(row);
         let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(message_links_off);
         let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(message_links_off);
         let list = mail::email(row).as_ref().and_then(message_links_off);
-        let carried = (on_reader && crate::mailview::links_off()) || self.card_page(row).is_some_and(|page| page.2);
-        ([reader, card, list].into_iter().flatten().reduce(|a, b| a || b), carried)
+        [reader, card, list].into_iter().flatten().reduce(|a, b| a || b)
+    }
+
+    pub(super) fn ai_note_thread_policy(&mut self, open: &str, messages: &[Value]) {
+        let Some(mut identity) = self.ai_link_identity(open, &self.ai_sources()) else { return; };
+        for message in messages {
+            if let Some(id) = message["id"].as_str() {
+                identity.id = crate::unified::real_id(id).into();
+                self.ai.log.sources.observe(identity.clone(), message_links_off(message));
+            }
+        }
     }
 
     pub(super) fn ai_note_link_policy(&mut self, row: &str, verdict: Option<bool>) {
@@ -1001,17 +1005,32 @@ impl Shell {
     }
 
     pub(super) fn ai_link_refetch_origin(&self, row: &str) -> Option<(Arc<()>, MessageId)> {
-        Some((self.ai.log.id.clone(), self.ai_link_identity(row, &self.ai_sources())?))
+        Some((self.ai.log.chat_id.clone(), self.ai_link_identity(row, &self.ai_sources())?))
     }
 
     pub(super) fn ai_note_link_refetch(&mut self, origin: Option<(Arc<()>, MessageId)>, message: &Value) {
-        if let Some((_, id)) = origin.filter(|(chat, _)| Arc::ptr_eq(chat, &self.ai.log.id)) {
+        if let Some((_, id)) = origin.filter(|(chat, _)| Arc::ptr_eq(chat, &self.ai.log.chat_id)) {
             self.ai.log.sources.observe(id, message_links_off(message));
         }
     }
 
+    pub(super) fn ai_reader_observer(&self) -> impl Fn(tools::MailSources) + Send + Sync + 'static {
+        let chat = self.ai.log.chat_id.clone();
+        let generation = app::session_gen();
+        move |sources| {
+            let flags: Vec<_> = sources.messages.into_iter().filter(|(_, verdict)| *verdict == Some(true)).collect();
+            if flags.is_empty() { return; }
+            let chat = chat.clone();
+            post::hop(move |shell, _| {
+                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.chat_id, &chat) {
+                    for (identity, verdict) in flags { shell.ai.log.sources.observe(identity, verdict); }
+                }
+            });
+        }
+    }
+
     pub(super) fn ai_copy_observer(&self) -> impl Fn(&jmap::Client, &crate::copymsg::Place, &str, &Value) + Send + Sync + 'static {
-        let chat = self.ai.log.id.clone();
+        let chat = self.ai.log.chat_id.clone();
         let generation = app::session_gen();
         move |client, place, id, message| {
             let verdict = message_links_off(message);
@@ -1019,7 +1038,7 @@ impl Shell {
             let chat = chat.clone();
             let id = MessageId { login: Login::id_for(client), account: place.account.clone(), id: id.into() };
             post::hop(move |shell, _| {
-                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.id, &chat) {
+                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.chat_id, &chat) {
                     shell.ai.log.sources.observe(id, verdict);
                 }
             });
@@ -1027,6 +1046,8 @@ impl Shell {
     }
 
     pub(super) fn ai_note_list_policy(&mut self) {
+        if self.ai.run.is_none() && self.ai.conversation.is_none() && self.ai.log.sources.members.is_empty()
+            && !self.ai.log.rows.iter().any(|entry| matches!(entry.row, Row::User { .. })) { return; }
         let sources = self.ai_sources();
         let mut observations = Vec::new();
         mail::visit_list_messages(|row, message| {
@@ -1046,15 +1067,14 @@ impl Shell {
         let Some(row) = passage.map(|p| p.source_row.as_str()).or(shown) else { return; };
         let current = self.ai_link_identity(row, sources);
         let Some(identity) = passage.and_then(|p| p.identity.clone()).or_else(|| current.clone()) else {
-            self.ai.log.sources.unresolved = true;
+            if let Some(text) = passage.map(|p| p.text.as_str()) {
+                self.ai.log.sources.urls.extend(tools::mail_observer::urls(text));
+            }
             return;
         };
         let saved = passage.and_then(|p| p.message.as_deref().and_then(message_links_off));
-        let (latest, carried) = (current.as_ref() == Some(&identity))
-            .then(|| self.ai_message_policy(row)).unwrap_or_default();
-        let carried = carried || passage.is_some_and(|p| p.links_off);
-        self.ai.log.sources.record(identity.clone(), combine_policy(latest, saved));
-        if carried { self.ai.log.sources.observe(identity, None); }
+        let latest = (current.as_ref() == Some(&identity)).then(|| self.ai_message_policy(row)).flatten();
+        self.ai.log.sources.record(identity, combine_policy(latest, saved));
     }
 
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -1109,9 +1129,10 @@ impl Shell {
         self.ai_wake(cx);
         let demo = self.demo;
         let log_id = self.ai.log.id.clone();
+        let chat_id = self.ai.log.chat_id.clone();
         std::thread::spawn(move || {
             if demo {
-                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default(), log_id, undo_source: None });
+                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default(), log_id, chat_id, undo_source: None });
                 demo_answer(host, &text, &cancel);
                 ai_finished(id, generation, None);
                 return;
@@ -1124,7 +1145,7 @@ impl Shell {
             let identity = &mail.list[0].1.username;
             let mut convo = conversation.unwrap_or_else(|| Conversation::new(identity));
             let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
-                login: mail.list[0].2.id.clone(), events: Default::default(), log_id, undo_source: Some(mail.clone()) });
+                login: mail.list[0].2.id.clone(), events: Default::default(), log_id, chat_id, undo_source: Some(mail.clone()) });
             let ctx = tools::Ctx::new(&settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });
             let _ = convo.send(&provider, &ctx, &text, open, &selection, |event| { host.emit(event); });

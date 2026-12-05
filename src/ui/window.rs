@@ -1939,8 +1939,11 @@ impl Shell {
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
                 let want_thread = crate::msgload::threading(&settings::snapshot());
+                let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
-                    let res = crate::msgload::fetch_for_open(&c, &id, want_thread).map(|(m, t)| {
+                    let res = crate::assistant::tools::mail_observer::reader(&c, observe, || {
+                        crate::msgload::fetch_for_open(&c, &id, want_thread)
+                    }).map(|(m, t)| {
                         let prepared = crate::msgload::prepared_body(&c, &id, &m);
                         (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
                     });
@@ -4474,6 +4477,12 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. }
+            | Event::Action(_) | Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. }
+            | Event::Wheel { .. } | Event::PointerMove { .. } | Event::PointerLeave | Event::FilesDropped(_)
+            | Event::FileHovered(_) | Event::Focus(false)) && self.ai_cancel_link_check() {
+            cx.request_redraw_all();
+        }
         // The recorder must never see paths dragged in from the desktop.
         match event {
             Event::FilesDropped(drop) => {

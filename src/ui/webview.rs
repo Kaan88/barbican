@@ -92,6 +92,8 @@ pub enum WebEvent {
     Ready(u64),
     /// Show `n` is on screen.
     Revealed(u64),
+    /// Trusted input in the page which may not have a host action.
+    Input,
     /// A shortcut pressed in the page.
     Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
@@ -112,6 +114,10 @@ pub enum WebEvent {
 }
 
 impl WebEvent {
+    pub(super) fn is_user_input(&self) -> bool {
+        matches!(self, Self::Input | Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
+    }
+
     pub(super) fn blocked_by_code_preview(&self, preview_open: bool) -> bool {
         preview_open && matches!(self, Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
     }
@@ -768,6 +774,7 @@ mod imp {
                         // the first height comes before `revealed`; a later one (images, a resize) redraws
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
+                        else if b == "input" { Some(WebEvent::Input) }
                         else if let Some(k) = b.strip_prefix("key:") {
                             if let Some((show, key)) = super::page_input(k) {
                                 if let Some(event) = super::page_key(key) { send_input(tag, show, event); }

@@ -388,7 +388,7 @@ impl Shell {
                     BodyPage::Reader if self.rx.shown_row.as_deref() != Some(row.as_str()) => return,
                     _ => self.body_page_msg(&page),
                 };
-                self.ai_passage(cx, row, message, &hit.selection, links_off, *action);
+                self.ai_passage(cx, row, message, &hit.selection, *action);
             }
             BodyCmd::Search => {
                 if let Some(q) = bm::search_query(&hit.selection) {

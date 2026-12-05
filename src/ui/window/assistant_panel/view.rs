@@ -79,7 +79,8 @@ pub(super) struct View {
     drag_row: Option<u64>,
     hover_row: Option<u64>,
     timer_row: Option<u64>,
-    link_check: Option<(Arc<()>, Instant)>,
+    link_check: Option<(Arc<()>, Instant, Cancel)>,
+    link_confirmation: Option<(u64, rich::Target, String)>,
     menu_row: Option<u64>,
     accessible_card_focus: Option<Hit>,
     armed_link: Option<(u64, rich::Target, String)>,
@@ -112,14 +113,19 @@ pub(super) struct View {
 impl View {
     fn begin_link_check(&mut self, now: Instant) -> Arc<()> {
         let token = Arc::new(());
-        self.link_check = Some((token.clone(), now));
+        self.cancel_link_check();
+        self.link_check = Some((token.clone(), now, Cancel::new()));
         token
     }
 
     fn finish_link_check(&mut self, token: &Arc<()>, now: Instant) -> Option<bool> {
-        if !self.link_check.as_ref().is_some_and(|(pending, _)| Arc::ptr_eq(pending, token)) { return None; }
-        let (_, press) = self.link_check.take().unwrap();
+        if !self.link_check.as_ref().is_some_and(|(pending, _, _)| Arc::ptr_eq(pending, token)) { return None; }
+        let (_, press, _) = self.link_check.take().unwrap();
         Some(now.saturating_duration_since(press) <= Duration::from_secs(5))
+    }
+
+    fn cancel_link_check(&mut self) {
+        if let Some((_, _, cancel)) = self.link_check.take() { cancel.cancel(); }
     }
 
     fn cancel_rich(&mut self, log: &mut Log) {
@@ -135,7 +141,7 @@ impl View {
 
     pub fn blur(&mut self, log: &mut Log) {
         self.cancel_rich(log);
-        self.link_check = None;
+        self.cancel_link_check();
         self.focus = None;
         self.accessible_card_focus = None;
         self.reveal_pending = false;
@@ -518,6 +524,20 @@ impl Paint<'_, '_> {
         y + height
     }
 
+    fn link_question(&mut self, panel: Rect, y: f32, href: &str) -> f32 {
+        let text = format!("Confirm this URL before opening it.\n{href}");
+        let width = (panel.w - 24.0).max(1.0);
+        let height = self.p.paragraph_height(Face::Ui, self.size, width, &text) + 48.0;
+        self.p.fill(Rect::new(panel.x, y, panel.w, height), self.pal.bar);
+        self.p.paragraph(Face::Ui, self.size, panel.x + 12.0, y + 6.0, width, &text, self.pal.text);
+        let buttons = y + height - 34.0;
+        self.frame_button(Hit::ConfirmLink, Rect::new(panel.x + 12.0, buttons, 80.0, 26.0),
+            "Open URL", button::Kind::Primary, true);
+        self.frame_button(Hit::CancelLink, Rect::new(panel.x + 100.0, buttons, 72.0, 26.0),
+            "Cancel", button::Kind::Secondary, true);
+        y + height
+    }
+
     fn composer(&mut self, panel: Rect, prompt: &mut TextArea, passage: Option<&str>, about: bool, usable: bool, hc: bool, active: bool) -> f32 {
         let pal = self.pal;
         let width = panel.w - 16.0;
@@ -726,6 +746,9 @@ impl Shell {
         let mut log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject.as_deref());
         if log.pending.is_some() && paint.view.close_confirmation == log.pending {
             log_top = paint.close_question(panel, log_top);
+        }
+        if let Some((_, _, href)) = paint.view.link_confirmation.clone() {
+            log_top = paint.link_question(panel, log_top, &href);
         }
         let log_bottom = paint.composer(panel, &mut ai.prompt, selection.as_deref(), subject.is_some(), provider.is_some(), hc,
             cx.focused() || self.background);
@@ -1113,13 +1136,18 @@ impl Shell {
         }
         let Some(mail) = mail else { return; };
         let Some(attempt) = self.ai.log.undo_attempt(i) else { return; };
+        let generation = app::session_gen();
+        let chat = self.ai.log.chat_id.clone();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
-            struct UndoHost;
+            struct UndoHost(Arc<()>, u64);
             impl Host for UndoHost {
                 fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+                fn mail_prepared(&self, sources: tools::MailSources) {
+                    super::post_chat_observations(self.0.clone(), self.1, sources);
+                }
             }
-            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost), mail, Cancel::new());
+            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost(chat, generation)), mail, Cancel::new());
             let result = change.undo(&ctx);
             post::hop(move |sh, cx| {
                 if sh.ai.log.finish_attempt(&attempt, change, result) {
@@ -1143,7 +1171,10 @@ impl Shell {
             }
             Hit::Close | Hit::ConfirmClose => self.ai_request_close(cx),
             Hit::Reset => self.ai.new_chat(),
-            Hit::Settings => self.ai_open_settings_popover(cx),
+            Hit::CancelLink => { self.ai.view.link_confirmation = None; }
+            Hit::ConfirmLink => {
+                if self.ai.input.is_some() { self.ai_confirm_link(cx, None); }
+            }            Hit::Settings => self.ai_open_settings_popover(cx),
             Hit::OpenAiSettings => self.ai_open_full_settings(cx),
             Hit::ClearSelection => {
                 self.ai.selection = None;
@@ -1233,7 +1264,7 @@ impl Shell {
                 };
                 let (login, client) = (login.clone(), client.clone());
                 let generation = app::session_gen();
-                let chat = self.ai.log.id.clone();
+                let chat = self.ai.log.chat_id.clone();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
                 std::thread::spawn(move || {
@@ -1241,13 +1272,17 @@ impl Shell {
                         if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
                     });
                     post::hop(move |sh, cx| {
-                        if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.id, &chat) { return; }
-                        let message = sh.ai.log.sources.draft_original(id, message);
+                        if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.chat_id, &chat) { return; }
+                        sh.ai.log.sources.observe(id.clone(), message.as_ref().ok().and_then(message_links_off));
                         if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
                         sh.ai.view.draft_load = None;
                         if !sh.ai_input_visible(cx) || !app::is_current(generation) { return; }
                         let result = if crate::unified::cached_client(&login).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
-                            message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind))
+                            message.and_then(|m| {
+                                sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind)?;
+                                crate::compose::assistant_origins(vec![id]);
+                                Ok(())
+                            })
                         } else {
                             Err("The original account is unavailable.".into())
                         };
@@ -1366,36 +1401,68 @@ impl Shell {
                 if accessible.is_some() { self.ai.view.accessible_card_focus = Some(hit); }
             }
         }
+        self.ai.view.link_confirmation = None;
+        self.ai_check_link(cx, row.id, target, href, accessible, false);
+    }
+
+    fn ai_confirm_link(&mut self, cx: &mut Cx<'_, Msg>, accessible: Option<mdshared_ui::a11y::accesskit::NodeId>) {
+        let Some((row, target, href)) = self.ai.view.link_confirmation.clone() else { return; };
+        let Some(index) = self.ai.log.rows.iter().position(|entry| entry.id == row) else { return; };
+        if self.ai_presented_link(index, target, &href).is_some() {
+            self.ai_check_link(cx, row, target, href, accessible, true);
+        }
+    }
+
+    fn ai_check_link(&mut self, cx: &mut Cx<'_, Msg>, row: u64, target: rich::Target, href: String,
+        accessible: Option<mdshared_ui::a11y::accesskit::NodeId>, confirmed: bool) {
         self.ai_cancel_link_check();
         self.ai_note_list_policy();
-        let messages: Vec<_> = self.ai.log.sources.members.keys().cloned().collect();
+        let messages: Vec<_> = self.ai.log.sources.members.iter().cloned().collect();
         if self.demo || messages.is_empty() {
-            return self.follow_assistant_link(cx, &href, self.ai.log.sources.blocked());
+            return self.ai_link_disposition(cx, row, target, &href, self.ai.log.sources.blocked(), confirmed);
         }
 
         let generation = app::session_gen();
         let mail = Arc::new(AppMail::new(generation, self.ai_sources()));
-        let chat = self.ai.log.id.clone();
+        let chat = self.ai.log.chat_id.clone();
         let token = self.ai.view.begin_link_check(cx.now());
+        let cancel = self.ai.view.link_check.as_ref().unwrap().2.clone();
         self.status = LINK_CHECK_STATUS.into();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
-            let checked = tools::check_link_sources(mail, messages);
+            let checked = tools::check_link_sources(mail, messages, cancel);
             post::hop(move |shell, cx| {
-                if !app::is_current(generation) || !Arc::ptr_eq(&shell.ai.log.id, &chat) { return; }
+                if !app::is_current(generation) || !Arc::ptr_eq(&shell.ai.log.chat_id, &chat) { return; }
                 shell.ai_note_list_policy();
                 let off = shell.ai.log.sources.finish_check(checked);
                 let Some(fresh) = shell.ai.view.finish_link_check(&token, cx.now()) else { return; };
                 if shell.status == LINK_CHECK_STATUS { shell.status.clear(); }
-                let presented = shell.ai_rich_row(row.id).and_then(|row| shell.ai_presented_link(row.index, target, &href));
+                let presented = shell.ai.log.rows.iter().position(|entry| entry.id == row)
+                    .and_then(|index| shell.ai_presented_link(index, target, &href));
                 let accepts_origin = accessible.map_or_else(|| cx.focused(), |id| cx.accessibility_accepts(id));
-                if fresh && presented.is_some() && shell.ai_input_visible(cx) && accepts_origin && !shell.modal_open()
-                    && !shell.cal_modal() && shell.menu.is_none() && shell.ai.view.menu.is_none() {
-                    shell.follow_assistant_link(cx, &href, off);
+                if fresh && presented.is_some() && shell.ai_input_visible(cx) && accepts_origin && !shell.ai_accessibility_disabled() {
+                    shell.ai_link_disposition(cx, row, target, &href, off, confirmed);
                 }
                 shell.ai_redraw(cx);
             });
         });
+    }
+
+    fn ai_link_disposition(&mut self, cx: &mut Cx<'_, Msg>, row: u64, target: rich::Target, href: &str,
+        off: bool, confirmed: bool) {
+        if confirmed { self.ai.view.link_confirmation = None; }
+        match self.ai.log.sources.disposition(href, off, confirmed) {
+            super::LinkDecision::Open => self.follow_assistant_link(cx, href, false),
+            super::LinkDecision::Flagged => self.follow_assistant_link(cx, href, true),
+            super::LinkDecision::Unavailable => {
+                self.follow_assistant_link(cx, href, true);
+                self.status = "Could not verify the mail for this link. Try again.".into();
+            }
+            super::LinkDecision::Confirm => {
+                self.ai.view.link_confirmation = Some((row, target, href.into()));
+                self.ai_redraw(cx);
+            }
+        }
     }
 
     pub(super) fn ai_presented_link(&self, index: usize, target: rich::Target, expected: &str) -> Option<String> {
@@ -1781,9 +1848,11 @@ impl Shell {
         true
     }
 
-    pub(super) fn ai_cancel_link_check(&mut self) {
-        self.ai.view.link_check = None;
-        if self.status == LINK_CHECK_STATUS { self.status.clear(); }
+    pub(in crate::ui::window) fn ai_cancel_link_check(&mut self) -> bool {
+        self.ai.view.cancel_link_check();
+        if self.status != LINK_CHECK_STATUS { return false; }
+        self.status.clear();
+        true
     }
 }
 
@@ -1812,7 +1881,8 @@ mod tests {
     fn accessible_focus_keeps_the_prompt_when_text_or_preedit_is_pending() {
         let mut panel = Panel::default();
         panel.event(AnswerEvent::Text("[Transcript link](https://example.test)".into()));
-        let targets = [Hit::Link(0, 0, 0), Hit::Reset, Hit::Close, Hit::Send, Hit::ConfirmClose];
+        let targets = [Hit::Link(0, 0, 0), Hit::Reset, Hit::Close, Hit::Send, Hit::ConfirmClose,
+            Hit::Actions, Hit::Settings, Hit::ClearSelection, Hit::Stop];
         for target in targets {
             panel.view.focus = Some(Hit::Prompt);
             panel.prompt.set_text("kept draft");

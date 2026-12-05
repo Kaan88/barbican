@@ -52,7 +52,7 @@ fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let subject = header.and_then(|m| m["subject"].as_str())
         .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
     let mut result = if opened { Outcome::ok("Opened in the reader.") } else { Outcome::deferred(destination, subject) };
-    result.mail_sources.unresolved = header.is_none();
+    result.mail_sources.ids.push(msg);
     Ok(result)
 }
 
@@ -319,79 +319,11 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
         t.client.assistant_request(&using, &payload["methodCalls"])
     })?;
-    ctx.record_mail_read(raw_mail_sources(&r["methodResponses"], &payload["methodCalls"], &t, ctx));
     let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
     let redactor = ctx.settings.provider_redactor();
     decode_raw_headers(&mut result);
     redactor.scrub(&mut result, &secret_field, true);
     Ok(Outcome::ok(pretty(&result)))
-}
-
-fn requires_phishing(filter: &Value) -> bool {
-    if filter["hasKeyword"] == "$phishing" { return true; }
-    let Some(conditions) = filter["conditions"].as_array().filter(|items| !items.is_empty()) else { return false; };
-    match filter["operator"].as_str() {
-        Some("AND") => conditions.iter().any(requires_phishing),
-        Some("OR") => conditions.iter().all(requires_phishing),
-        Some("NOT") if conditions.len() == 1 => conditions[0]["notKeyword"] == "$phishing",
-        _ => false,
-    }
-}
-
-fn raw_mail_sources(responses: &Value, calls: &Value, selected: &Target, ctx: &Ctx) -> super::MailSources {
-    let mut sources = super::MailSources::default();
-    for item in responses.as_array().into_iter().flatten() {
-        let Some(method) = item[0].as_str() else { sources.unresolved = true; continue; };
-        if method == "error" { continue; }
-        let Some((kind, verb)) = method.split_once('/') else { sources.unresolved = true; continue; };
-        let object = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
-        let body = &item[1];
-        sources.unresolved |= super::unverifiable_record_links(method, body);
-        if object == "email" && verb.eq_ignore_ascii_case("query") {
-            let call = calls.as_array().into_iter().flatten().find(|call| call[2] == item[2]);
-            let flagged = call.is_some_and(|call| requires_phishing(&call[1]["filter"]));
-            let Some(account) = body["accountId"].as_str() else { sources.unresolved = true; continue; };
-            if mail::target_of(&*ctx.mail, &selected.login, account).is_err() { sources.unresolved = true; continue; }
-            let Some(ids) = body["ids"].as_array() else { sources.unresolved = true; continue; };
-            for id in ids {
-                let Some(id) = id.as_str().filter(|id| !id.is_empty()) else { sources.unresolved = true; continue; };
-                let message = mail::MessageId { login: selected.login.clone(), account: account.into(), id: id.into() };
-                if flagged { sources.messages.push((message, Some(true))); }
-                else { sources.ids.push(message); }
-            }
-            continue;
-        }
-        if verb.eq_ignore_ascii_case("parse") {
-            // A parse may consume a mail attachment by blob ID. The response has no
-            // authoritative Email/keywords snapshot for the source of those bytes.
-            sources.unresolved = true;
-            continue;
-        }
-        if matches!(object.as_str(), "core" | "mailbox" | "identity" | "principal" | "vacationresponse"
-            | "calendar" | "calendarevent" | "calendareventnotification" | "contactcard" | "addressbook"
-            | "maskedemail" | "task" | "metric" | "clusternode" | "coordinator") {
-            continue;
-        }
-        // ID and state queries contain no message text.
-        if matches!(object.as_str(), "email" | "thread")
-            && ["query", "queryChanges", "changes"].iter().any(|name| verb.eq_ignore_ascii_case(name)) { continue; }
-        if object == "thread" && verb.eq_ignore_ascii_case("get") { continue; }
-        let (Some(account), Some(messages)) = (body["accountId"].as_str(), body["list"].as_array()) else {
-            sources.unresolved = true;
-            continue;
-        };
-        if object != "email" || !verb.eq_ignore_ascii_case("get") {
-            sources.unresolved = true;
-            continue;
-        }
-        if messages.is_empty() { continue; }
-        let Ok(target) = mail::target_of(&*ctx.mail, &selected.login, account) else {
-            sources.unresolved = true;
-            continue;
-        };
-        sources.merge(target.mail_sources(messages));
-    }
-    sources
 }
 
 fn describe_masked(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -526,7 +458,6 @@ pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
-    ctx.record_mail_read(super::MailSources { unresolved: true, ..Default::default() });
     let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), None, BlobRead::Message)?;
     let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
@@ -538,6 +469,10 @@ fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }
     }).map(char::len_utf8).sum();
     let text = &inspected[..super::super::redact::marker_boundary(&inspected, cut)];
+    let ids: Vec<_> = ctx.mail_blobs.lock().unwrap_or_else(|error| error.into_inner())
+        .origins(&t.login, &t.account, blob).into_iter().flatten().cloned().collect();
+    let urls = if ids.is_empty() { super::mail_observer::urls(text) } else { Default::default() };
+    ctx.record_mail_read(super::MailSources { ids, urls, ..Default::default() });
     let truncated = text.chars().count() < chars;
     Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
 }

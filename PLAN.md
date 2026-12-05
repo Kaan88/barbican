@@ -125,6 +125,28 @@ record.
   assertions and seven visual probes at 100% without foreground activation.
   Review captures are in `../review/img/v35-aitext/round5/`.
 
+### v35-aitext sixth review
+
+- The assistant observes responses at the JMAP transport boundary, including query changes,
+  transfers, undo and the first response of a truncated body read. Reader bodies and thread
+  headers publish flags to the same account-qualified chat policy.
+- A chat remembers observed phishing flags. Each activation checks current keywords in parallel
+  across accounts. A failed or interrupted check only affects that activation. URLs from
+  unverifiable sources show their destination inline and require a second activation.
+- Assistant-derived drafts keep their origins in local profile data through save, park and
+  recovery. Reply and forward keep the normal composer keyword behavior.
+- New Chat invalidates old checks and observations. Any window input cancels the active
+  check. AccessKit focus preserves unsent text and IME composition on the remaining controls.
+- A full-body response installs only into the original login, account and message. It merges
+  refetched keywords and can clear the cached link block after a verified clean read. The
+  row-only guard also exists on the lane's main baseline, `dfca648`.
+- Private-desktop probes run at 100%. The harness has no private-desktop DPI override.
+  Existing layout and hit-testing units cover scale 1.5.
+- The full Rust suite passed 2,421 unit tests and two integration tests, with 47 ignored.
+  Release built without warnings. Parity and privacy passed.
+- Five private-desktop screens passed 85 interaction assertions and seven visual probes
+  without foreground activation. Review captures are in `../review/img/v35-aitext/round6/`.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

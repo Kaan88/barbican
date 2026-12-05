@@ -45,7 +45,7 @@ fn approval_node(label: &str, author: &str, rect: Rect) -> mdshared_ui::a11y::ac
 
 impl Panel {
     pub(super) fn accessible_focus_allowed(&self, hit: Hit) -> bool {
-        let guarded = card_action(hit) || matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose);
+        let guarded = card_action(hit) || matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose | Hit::Actions | Hit::Settings | Hit::ClearSelection | Hit::Stop | Hit::ConfirmLink | Hit::CancelLink);
         !guarded || self.prompt.text().is_empty() && self.prompt.preedit().is_none()
     }
 
@@ -64,7 +64,7 @@ impl Panel {
             }
         }
         self.view.focus = Some(hit);
-        if matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose) {
+        if matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose | Hit::Actions | Hit::Settings | Hit::ClearSelection | Hit::Stop | Hit::ConfirmLink | Hit::CancelLink) {
             self.view.accessible_card_focus = Some(hit);
         }
         true
@@ -178,10 +178,15 @@ impl Panel {
             (Hit::Provider, "AI service and model"), (Hit::Effort, "Effort"),
             (Hit::Reset, "New chat"), (Hit::Settings, "Assistant settings"), (Hit::Close, "Close assistant"),
             (Hit::ConfirmClose, "Close panel and deny the pending action"),
+            (Hit::ConfirmLink, "Open confirmed URL"), (Hit::CancelLink, "Cancel URL confirmation"),
         ] {
             let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) else { continue; };
             let author = format!("assistant.{hit:?}");
             children.push(add(&author, a11y::button(label, &author, rect, disabled), Some(hit), None));
+        }
+        if let Some((_, _, href)) = &view.link_confirmation {
+            let author = "assistant.link-confirmation";
+            children.push(add(author, a11y::text(href, author, Rect::default()), None, None));
         }
         let mut rows = Vec::new();
         let mut message = 0;
@@ -305,7 +310,7 @@ impl Shell {
         Some((row, target, href))
     }
 
-    fn ai_accessibility_disabled(&self) -> bool {
+    pub(super) fn ai_accessibility_disabled(&self) -> bool {
         self.modal_open() || self.cal_modal() || self.menu.is_some()
             || self.ai.view.menu.is_some() || self.ai_settings_popover_open() || self.ai.prompt.menu_open()
     }
@@ -364,6 +369,9 @@ impl Shell {
                 if let Some((row, target, href)) = self.ai_accessible_link(req) {
                     self.ai_activate_link(cx, row, target, &href, Some(req.target_node));
                 }
+            }
+            Action::Click if hit == Hit::ConfirmLink && self.ai.view.control_visible(hit) => {
+                self.ai_confirm_link(cx, Some(req.target_node));
             }
             Action::Click if !card_action(hit) && self.ai.view.control_visible(hit) => {
                 self.ai_click(cx, hit);
@@ -438,7 +446,7 @@ mod tests {
         for _ in 0..2 {
             let (_, _, href) = shell.ai_accessible_link(&request).expect("accepted AccessKit link");
             let sources = &mut shell.ai.log.sources;
-            let verdict = tools::check_link_sources(mail.clone(), sources.members.keys().cloned().collect());
+            let verdict = tools::check_link_sources(mail.clone(), sources.members.iter().cloned().collect(), Cancel::new());
             let off = sources.finish_check(verdict);
             assert_eq!(crate::ui::webview::link_action(&href, off), crate::ui::webview::LinkAct::Refuse);
         }

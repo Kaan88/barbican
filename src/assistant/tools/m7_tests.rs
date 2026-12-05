@@ -54,9 +54,11 @@ fn draft_and_send_use_the_approved_body_recipients_and_identity() {
     let s = drafts();
     let h = Arc::new(fake::TestHost::new(true));
     let c = context(&s, Actions::Ask, h.clone());
-    assert_eq!(run(&c, "save_draft", compose_args()).unwrap(), Outcome::ok("Saved to Drafts."));
+    let draft = run(&c, "save_draft", compose_args()).unwrap();
+    assert_eq!(draft.content, "Saved to Drafts.");
+    assert_eq!(draft.mail_sources.ids.len(), 1);
     assert!(s.calls("EmailSubmission/set").is_empty());
-    assert_eq!(run(&c, "send_message", compose_args()).unwrap(), Outcome::ok("Sent."));
+    assert_eq!(run(&c, "send_message", compose_args()).unwrap().content, "Sent.");
     let mail = &s.calls("Email/set")[1]["create"]["d"];
     assert_eq!(mail["from"][0]["email"], "sales@example.test");
     assert_eq!(mail["cc"][0]["email"], "cc@example.test");

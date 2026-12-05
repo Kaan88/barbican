@@ -17,7 +17,7 @@ struct State {
     draft_account: Option<String>,
     answering: Option<String>,
     forwarding: bool,
-    source_links_off: bool,
+    assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     in_reply_to: Vec<String>,
     references: Vec<String>,
     identities: Vec<String>,
@@ -672,10 +672,6 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
-    if !matches!(kind, ComposeKind::New)
-        && m.is_some_and(|m| crate::assistant::tools::mail::message_links_off(m) == Some(true)) {
-        keep_source_links_off();
-    }
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
@@ -875,7 +871,6 @@ pub fn draft_priority(m: &Value) -> i8 {
 /// (`rte::set_image_bytes`).
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
-    if crate::assistant::tools::mail::message_links_off(m) == Some(true) { keep_source_links_off(); }
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
     let draft_from = from["email"].as_str().map(|e| (from["name"].as_str().unwrap_or("").to_string(), e.to_string()));
@@ -948,8 +943,8 @@ pub fn bind_inline(doc: &mut Doc, inline: &[(String, Attachment)]) -> Vec<(Strin
 }
 
 /// The message the composer would send (or save) now.
-pub(crate) fn keep_source_links_off() {
-    ST.with(|s| s.borrow_mut().source_links_off = true);
+pub(crate) fn assistant_origins(origins: Vec<crate::assistant::tools::mail::MessageId>) {
+    ST.with(|s| s.borrow_mut().assistant_origins = origins);
 }
 
 pub fn outgoing(f: &Fields) -> Outgoing {
@@ -990,7 +985,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             classification: f.classification,
             // the composer's tag menu lists the sidebar's tags, in that order
             keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}"))
-                .chain(s.source_links_off.then(|| "$phishing".into())).collect(),
+                .collect(),
+            assistant_origins: s.assistant_origins.clone(),
             from_override: (f.from_custom && f.from_email.contains('@'))
                 .then(|| (f.from_name.trim().to_string(), f.from_email.trim().to_string())),
             // a typed sender replaces the tag (Bulwark: the helper is hidden with the override)

@@ -373,7 +373,7 @@ pub fn folder_of<'a>(m: &Value, folders: &'a [Folder], login: &str, account: &st
 // ---------------------------------------------------------------- resolving a message
 
 /// One message as a tool works on it: the three ids of its `<email>` tag.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct MessageId {
     pub login: String,
     pub account: String,
@@ -381,7 +381,7 @@ pub struct MessageId {
 }
 
 pub(crate) fn message_links_off(message: &Value) -> Option<bool> {
-    if message["keywords"]["$phishing"] == true || message["__bodyLinksOff"] == true { return Some(true); }
+    if message["keywords"]["$phishing"] == true { return Some(true); }
     if message["__unknownBodyPolicy"] == true { return None; }
     match message["keywords"].as_object()?.get("$phishing") {
         None | Some(Value::Bool(false)) => Some(false),
@@ -450,7 +450,7 @@ impl Target {
             return Err(LOGGED_OUT.into());
         }
         ctx.begin(write)?;
-        let out = f();
+        let out = super::mail_observer::scoped(ctx, self, f);
         drop(turn);
         let out = out?;
         if !write {
@@ -462,10 +462,10 @@ impl Target {
     /// A shared writer with several requests, each observed by the same stop and login guard.
     pub(super) fn guarded<T>(&self, ctx: &Ctx, work: impl FnOnce(&dyn Fn(bool) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
         let _turn = self.source.queue.enter(ctx)?;
-        work(&|write| {
+        super::mail_observer::scoped(ctx, self, || work(&|write| {
             if !ctx.mail.is_live(&self.source) { return Err(LOGGED_OUT.into()); }
             ctx.begin(write)
-        })
+        }))
     }
 
     /// One JMAP method per dispatch, with a checkpoint between requests. Do not put a multi-call
@@ -475,9 +475,6 @@ impl Target {
         let r = self.send(ctx, method.ends_with("/set"), || self.client.call(json!([[method, args, "m"]])))?;
         let result = r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
             .ok_or("The server returned no result for the mail request.")?;
-        if super::unverifiable_record_links(method, &result) {
-            ctx.record_mail_read(super::MailSources { unresolved: true, ..Default::default() });
-        }
         Ok(result)
     }
 
@@ -490,28 +487,11 @@ impl Target {
         if let Some(properties) = args["properties"].as_array_mut() {
             if !properties.iter().any(|property| property == "keywords") { properties.push(json!("keywords")); }
         }
-        let messages = self.get(ctx, "Email/get", args)?;
-        ctx.record_mail_read(self.mail_sources(&messages));
-        Ok(messages)
-    }
-
-    pub(super) fn mail_sources(&self, messages: &[Value]) -> super::MailSources {
-        let mut sources = super::MailSources::default();
-        for message in messages {
-            let id = message["id"].as_str().filter(|id| !id.is_empty());
-            let verdict = message_links_off(message);
-            sources.unresolved |= id.is_none() || verdict.is_none();
-            if let Some(id) = id {
-                sources.messages.push((MessageId { login: self.login.clone(), account: self.account.clone(), id: id.into() }, verdict));
-            }
-        }
-        sources
+        self.get(ctx, "Email/get", args)
     }
 
     pub(super) fn email_body(&self, ctx: &Ctx, id: &str) -> Result<Value, String> {
-        let message = self.send(ctx, false, || self.client.email_body(id))?;
-        ctx.record_mail_read(self.mail_sources(std::slice::from_ref(&message)));
-        Ok(message)
+        self.send(ctx, false, || self.client.email_body(id))
     }
 
 }
@@ -558,23 +538,40 @@ pub(super) fn link_verdicts(ctx: &Ctx, messages: Vec<MessageId>) -> super::MailS
     for message in messages {
         groups.entry((message.login, message.account)).or_default().push(message.id);
     }
-    let mut result = super::MailSources::default();
-    for ((login, account), ids) in groups {
-        let target = target_of(ctx.mail.as_ref(), &login, &account).ok();
-        let batch_size = target.as_ref().map_or(ids.len(), |target| target.client.max_get().max(1));
-        for batch in ids.chunks(batch_size) {
-            let response = target.as_ref().and_then(|target| target.request(ctx, "Email/get",
-                json!({"ids": batch, "properties": ["keywords"]})).ok())
-                .filter(|response| response["accountId"] == account);
-            let messages = response.as_ref().and_then(|response| response["list"].as_array());
-            for id in batch {
-                let mut matches = messages.into_iter().flatten().filter(|message| message["id"] == *id);
-                let verdict = matches.next().and_then(message_links_off).filter(|_| matches.next().is_none());
-                result.messages.push((MessageId { login: login.clone(), account: account.clone(), id: id.clone() }, verdict));
-            }
-        }
-    }
-    result
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = groups.into_iter().map(|((login, account), ids)| {
+            scope.spawn(move || {
+                let target = target_of(ctx.mail.as_ref(), &login, &account).ok();
+                let batch_size = target.as_ref().map_or(ids.len(), |target| target.client.max_get().max(1));
+                for batch in ids.chunks(batch_size) {
+                    if ctx.checkpoint().is_err() { break; }
+                    let response = target.as_ref().and_then(|target| {
+                        if !ctx.mail.is_live(&target.source) { return None; }
+                        let responses = target.client.call(json!([["Email/get", {
+                            "accountId": account, "ids": batch, "properties": ["keywords"]
+                        }, "verify"]])).ok()?;
+                        if !ctx.mail.is_live(&target.source) { return None; }
+                        responses.into_iter().find(|r| r[0] == "Email/get" && r[2] == "verify" && r[1]["accountId"] == account)
+                    });
+                    let list = response.as_ref().and_then(|response| response[1]["list"].as_array());
+                    let observations = batch.iter().map(|id| {
+                        let mut found = list.into_iter().flatten().filter(|message| message["id"] == *id);
+                        let first = found.next().and_then(message_links_off);
+                        let verdict = match found.next() {
+                            None => first,
+                            Some(next) if first == Some(true) || message_links_off(next) == Some(true)
+                                || found.any(|message| message_links_off(message) == Some(true)) => Some(true),
+                            Some(_) => None,
+                        };
+                        (MessageId { login: login.clone(), account: account.clone(), id: id.clone() }, verdict)
+                    }).collect();
+                    ctx.record_mail_read(super::MailSources { messages: observations, ..Default::default() });
+                }
+            })
+        }).collect();
+        for job in jobs { let _ = job.join(); }
+    });
+    ctx.mail_reads.lock().unwrap_or_else(|error| error.into_inner()).clone()
 }
 
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
@@ -1819,14 +1816,6 @@ impl crate::copymsg::Side for CopySide<'_> {
     fn call(&self, calls: Value) -> Result<Vec<Value>, String> {
         let read = calls[0][0] == "Email/get";
         self.target.send(self.ctx, !read, || self.target.client.call(calls))
-    }
-
-    fn observed_message(&self, place: &crate::copymsg::Place, id: &str, message: &Value) {
-        let id = MessageId { login: self.target.login.clone(), account: place.account.clone(), id: id.into() };
-        self.ctx.record_mail_read(super::MailSources {
-            messages: vec![(id, message_links_off(message))],
-            ..Default::default()
-        });
     }
 
     fn download(&self, account: &str, blob: &str) -> Result<Vec<u8>, String> {

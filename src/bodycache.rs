@@ -183,6 +183,9 @@ impl BodyCache {
         let m = Arc::make_mut(v);
         for key in ["bodyValues", "__cidBodyValues", "__bodyLimit", "keywords", "__unknownBodyPolicy", "__bodyLinksOff"] {
             if let Some(value) = full.get(key) { m[key] = value.clone(); }
+            else if matches!(key, "__unknownBodyPolicy" | "__bodyLinksOff") {
+                if let Some(message) = m.as_object_mut() { message.remove(key); }
+            }
         }
         let w = weight(m);
         self.bytes = self.bytes + w - *old;

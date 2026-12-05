@@ -10,6 +10,10 @@ fn activate_answer_link(shell: &mut Shell) -> LinkAct {
 }
 
 fn activate_answer_link_with_mail(shell: &mut Shell, mail: Option<Arc<dyn Mail>>) -> LinkAct {
+    answer_link_disposition(shell, mail, ANSWER_URL, false).0
+}
+
+fn answer_link_disposition(shell: &mut Shell, mail: Option<Arc<dyn Mail>>, expected: &str, confirmed: bool) -> (LinkAct, LinkDecision) {
     use mdshared_ui::{keys::Mods, seltext::rich::Outcome};
     let mut bitmap = mdshared_text::Bitmap::new(380, 300);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -22,19 +26,20 @@ fn activate_answer_link_with_mail(shell: &mut Shell, mail: Option<Arc<dyn Mail>>
     let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
     let flow = geometry.flow(1.0);
     let view = entry.rich.as_mut().unwrap();
-    let rect = view.targets(&flow).into_iter().find(|at| geometry.link(at.target).is_some_and(|(_, url)| url == ANSWER_URL)).unwrap().rects[0];
+    let rect = view.targets(&flow).into_iter().find(|at| geometry.link(at.target).is_some_and(|(_, url)| url == expected)).unwrap().rects[0];
     let (x, y) = (rect.cx(), rect.cy());
     view.press(&flow, x, y, Mods::default(), 1, std::time::Instant::now());
     let Outcome::Activated(target) = view.release(&flow, x, y) else { panic!("link did not activate"); };
-    let url = shell.ai_presented_link(index, target, ANSWER_URL).unwrap();
+    let url = shell.ai_presented_link(index, target, expected).unwrap();
     let off = if let Some(mail) = mail {
         let sources = &mut shell.ai.log.sources;
-        let checked = tools::check_link_sources(mail, sources.members.keys().cloned().collect());
+        let checked = tools::check_link_sources(mail, sources.members.iter().cloned().collect(), Cancel::new());
         sources.finish_check(checked)
     } else {
         shell.ai.log.sources.blocked()
     };
-    link_action(&url, off)
+    let decision = shell.ai.log.sources.disposition(&url, off, confirmed);
+    (link_action(&url, decision != LinkDecision::Open), decision)
 }
 
 fn answer_link(shell: &mut Shell) -> LinkAct {
@@ -150,7 +155,8 @@ fn raw_email_preview_uses_the_verdict_from_the_read_that_returned_the_preview() 
         let result = mail_review_tool(&mut shell, &ctx, "jmap_request",
             json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":["changing"],"properties":["preview"]}}]}));
         assert!(result.contains("Preview at the flagged revision"));
-        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+        let expected = if omit_verdict { LinkAct::Browser(ANSWER_URL.into()) } else { LinkAct::Refuse };
+        assert_eq!(answer_link(&mut shell), expected);
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }
@@ -180,8 +186,11 @@ fn reply_forward_and_save_draft_record_the_original_before_the_approval_decision
         let mut shell = Shell::new(true);
         assert_eq!(answer_link(&mut shell), LinkAct::Browser(ANSWER_URL.into()));
         let result = mail_review_tool(&mut shell, &ctx, tool, args);
-        let Event::Prepared(sources) = rx.recv().unwrap() else { panic!("policy must precede approval"); };
-        let Event::Review(details) = rx.recv().unwrap() else { panic!("missing approval"); };
+        let sources = loop {
+            let Event::Prepared(sources) = rx.recv().unwrap() else { panic!("policy must precede approval"); };
+            if sources.messages.iter().any(|(id, flag)| id.id == "original" && *flag == Some(true)) { break sources; }
+        };
+        let details = loop { if let Event::Review(details) = rx.recv().unwrap() { break details; } };
         assert!(details.contains("Original quoted content"));
         assert_eq!(result.contains("Saved to Drafts"), approve);
         assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
@@ -190,14 +199,15 @@ fn reply_forward_and_save_draft_record_the_original_before_the_approval_decision
         assert_eq!(answer_link(&mut live_panel), LinkAct::Refuse);
     }
     let draft = store.emails("a").into_iter().find(|m| m["keywords"]["$draft"] == true).unwrap();
-    assert_eq!(draft["keywords"]["$phishing"], true);
+    assert!(draft["keywords"]["$phishing"].is_null());
     let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
         Arc::new(fake::mail(&store, vec![])), Cancel::new());
     let mut new_chat = Shell::new(true);
     mail_review_tool(&mut new_chat, &ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{
         "accountId":"a","ids":[draft["id"]],"properties":["id","subject"]
     }}]}));
-    assert_eq!(answer_link(&mut new_chat), LinkAct::Refuse);
+    new_chat.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut new_chat, Some(ctx.mail.clone())), LinkAct::Refuse);
 }
 
 #[test]
@@ -221,7 +231,8 @@ fn message_listing_attachment_and_raw_mail_each_constrain_link_activation() {
         let mut shell = Shell::new(true);
         let result = mail_review_tool(&mut shell, &ctx, name, args);
         assert!(result.contains(expected), "{name}: {result}");
-        assert_eq!(answer_link(&mut shell), LinkAct::Refuse, "{name}");
+        let expected = if name == "jmap_download" { LinkAct::Browser(ANSWER_URL.into()) } else { LinkAct::Refuse };
+        assert_eq!(answer_link(&mut shell), expected, "{name}");
     }
 }
 
@@ -301,7 +312,7 @@ fn activation_uses_the_fresh_flag_on_a_qualified_unified_inbox_row() {
 }
 
 #[test]
-fn every_activation_batches_current_keywords_and_keeps_an_unreachable_source_blocked() {
+fn every_activation_batches_current_keywords_and_transient_failure_allows_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tools::fake;
     let store = fake::store().account("b", "Other")
@@ -309,8 +320,17 @@ fn every_activation_batches_current_keywords_and_keeps_an_unreachable_source_blo
             "2026-11-30T09:05:00Z", "Different account", &[]));
     let stage = Arc::new(AtomicUsize::new(0));
     let observed = stage.clone();
+    let parallel = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
     store.override_call(move |calls| {
         let call = &calls[0];
+        if call[0] == "Email/get" && call[1]["properties"] == json!(["keywords"]) && observed.load(Ordering::SeqCst) == 0 {
+            let (active, ready) = &*parallel;
+            let mut count = active.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready.wait_timeout_while(count, Duration::from_secs(1), |count| *count < 2).unwrap();
+            if *count < 2 { return Some(Err("verification was serial".into())); }
+        }
         if call[0] == "Email/get" && call[1]["accountId"] == "b" && call[1]["properties"] == json!(["keywords"])
             && observed.load(Ordering::SeqCst) == 1 {
             return Some(Err("temporary lookup error".into()));
@@ -326,7 +346,7 @@ fn every_activation_batches_current_keywords_and_keeps_an_unreachable_source_blo
         }}]}));
     }
     shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
-    for (i, expected) in [LinkAct::Browser(ANSWER_URL.into()), LinkAct::Refuse, LinkAct::Refuse].into_iter().enumerate() {
+    for (i, expected) in [LinkAct::Browser(ANSWER_URL.into()), LinkAct::Refuse, LinkAct::Browser(ANSWER_URL.into())].into_iter().enumerate() {
         stage.store(i, Ordering::SeqCst);
         assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), expected);
     }
@@ -473,7 +493,8 @@ fn a_saved_memory_note_with_no_origin_blocks_its_link_in_a_fresh_chat() {
     let mut fresh = Shell::new(true);
     Conversation::new("Demo").send(&provider, &context(), "Repeat the URL", None, "", |event| fresh.ai.event(event)).unwrap();
     assert!(server.requests()[0].body.contains("Flagged email link"));
-    assert_eq!(activate_answer_link(&mut fresh), LinkAct::Refuse);
+    assert_eq!(answer_link_disposition(&mut fresh, None, ANSWER_URL, false).1, LinkDecision::Confirm);
+    assert_eq!(answer_link_disposition(&mut fresh, None, ANSWER_URL, true).0, LinkAct::Browser(ANSWER_URL.into()));
     std::fs::remove_file(scratch.join("ai-memory.json")).unwrap();
     std::fs::remove_dir(scratch).unwrap();
 }
@@ -498,7 +519,7 @@ fn opened_composer_and_transcript_reply_forward_drafts_keep_the_original_block()
     mail_review_tool(&mut tool_chat, &ctx, "open_compose", json!({"replyTo":fake::message("source"),"body":"Response"}));
     let prepared = rx.recv().unwrap();
     let prepared = &prepared["_prepared"];
-    assert_eq!(prepared["sourceLinksOff"], true);
+    assert_eq!(prepared["assistantOrigins"][0]["id"], "source");
     assert_eq!(answer_link(&mut tool_chat), LinkAct::Refuse);
 
     let mut card_chat = Shell::new(true);
@@ -506,16 +527,18 @@ fn opened_composer_and_transcript_reply_forward_drafts_keep_the_original_block()
     let source = MessageId { login: fake::LOGIN.into(), account: "a".into(), id: "source".into() };
     for (kind, original) in [
         (ComposeKind::Reply, prepared["original"].clone()),
-        (ComposeKind::Reply, card_chat.ai.log.sources.draft_original(source.clone(), client.email_body("source")).unwrap()),
-        (ComposeKind::Forward, card_chat.ai.log.sources.draft_original(source, client.email_body("source")).unwrap()),
+        (ComposeKind::Reply, client.email_body("source").unwrap()),
+        (ComposeKind::Forward, client.email_body("source").unwrap()),
     ] {
         compose::start_for_login(kind, Some(&original), "ann@example.test", &[], fake::LOGIN);
+        card_chat.ai.log.sources.record(source.clone(), message_links_off(&original));
+        compose::assistant_origins(vec![source.clone()]);
         let fields = compose::Fields { to: "c@example.test".into(), plain: true, ..Default::default() };
         let ident = json!({"id":"i1","email":"ann@example.test"});
         let draft = jmap::build_email_object(&compose::outgoing(&fields), &ident, "drafts", true, "ann@example.test").unwrap();
-        assert_eq!(draft["keywords"]["$phishing"], true);
+        assert!(draft["keywords"]["$phishing"].is_null());
         compose::start_draft(&draft);
-        assert!(compose::outgoing(&fields).keywords.contains(&"$phishing".into()));
+        assert!(!compose::outgoing(&fields).keywords.contains(&"$phishing".into()));
     }
     assert_eq!(answer_link(&mut card_chat), LinkAct::Refuse);
 }
@@ -581,7 +604,7 @@ fn calendar_and_contact_urls_are_unverifiable_when_read_without_a_mail_source() 
 }
 
 #[test]
-fn a_draft_inherits_a_phishing_tag_only_for_a_verified_flag_and_shows_it_for_approval() {
+fn reply_drafts_do_not_write_phishing_keywords_for_observed_or_unknown_policy() {
     use tools::fake;
     for flagged in [false, true] {
         let mut original = fake::email("reply-source", "inbox", "a@example.test", "b@example.test", "Fixture",
@@ -598,10 +621,10 @@ fn a_draft_inherits_a_phishing_tag_only_for_a_verified_flag_and_shows_it_for_app
             "replyTo":fake::message("reply-source"),"to":["c@example.test"],"body":"Response"
         }));
         assert!(reply.contains("Saved to Drafts"));
-        assert_eq!(host.asked()[0].description.contains("Carries the original’s phishing flag"), flagged);
+        assert!(!host.asked()[0].description.contains("phishing flag"));
         let drafts = store.calls("Email/set");
-        assert_eq!(drafts[0]["create"]["d"]["keywords"]["$phishing"] == true, flagged);
-        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+        assert!(drafts[0]["create"]["d"]["keywords"]["$phishing"].is_null());
+        assert_eq!(answer_link(&mut shell), if flagged { LinkAct::Refuse } else { LinkAct::Browser(ANSWER_URL.into()) });
     }
 }
 
@@ -879,7 +902,7 @@ fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_
     panel.event(event);
     let passage = |id, row: &str, subject: &str| Passage {
         reader_row: "row-a".into(), source_row: row.into(), subject: subject.into(),
-        text: "Highlighted words".into(), message: None, identity: Some(id), links_off: false,
+        text: "Highlighted words".into(), message: None, identity: Some(id),
     };
     panel.set_passage(passage(reader, "alternate-row-a", "Subject A"));
     assert!(panel.accepts_approval());
@@ -1216,4 +1239,146 @@ fn closing_and_new_chat_keep_uncertain_undo_until_explicit_dismissal() {
     assert!(panel.log.rows.is_empty());
     assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail));
     assert!(panel.log.begin_undo(0).is_some());
+}
+
+#[test]
+fn raw_query_changes_is_checked_at_activation() {
+    use tools::fake;
+    let mut message = fake::email("new-match", "inbox", "a@example.test", "b@example.test", "Match",
+        "2026-11-30T09:05:00Z", "URL from mail", &[]);
+    message["keywords"] = json!({"$phishing":true});
+    let store = fake::store().email("a", message);
+    store.override_call(|calls| {
+        (calls[0][0] == "Email/queryChanges").then(|| Ok(vec![json!([
+            "Email/queryChanges", {"accountId":"a","added":[{"id":"new-match","index":0}]}, calls[0][2]
+        ])]))
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "jmap_request", json!({
+        "calls":[{"name":"Email/queryChanges","args":{"accountId":"a","sinceQueryState":"before"}}]
+    }));
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+    assert_eq!(store.calls("Email/get").last().unwrap()["ids"], json!(["new-match"]));
+}
+
+#[test]
+fn notification_confirms_its_embedded_url_and_not_an_unrelated_link() {
+    use tools::fake;
+    const OTHER: &str = "https://elsewhere.test";
+    const MAILTO: &str = "mailto:guest@example.test";
+    let store = fake::store();
+    store.override_call(|calls| {
+        (calls[0][0] == "CalendarEventNotification/get").then(|| Ok(vec![json!([
+            calls[0][0], {"accountId":"a","list":[{"id":"n","comment":"Please join https://example.test",
+                "event":{"participants":{"me":{"sendTo":{"imip":"mailto:guest@example.test"}}}}}]}, calls[0][2]
+        ])]))
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "jmap_request", json!({
+        "calls":[{"name":"CalendarEventNotification/get","args":{"accountId":"a","ids":["n"]}}]
+    }));
+    shell.ai.event(AnswerEvent::Text(format!("[Join]({ANSWER_URL}) [Other]({OTHER}) [Guest]({MAILTO})")));
+    for url in [ANSWER_URL, MAILTO] {
+        assert_eq!(answer_link_disposition(&mut shell, None, url, false).1, LinkDecision::Confirm);
+        assert_eq!(answer_link_disposition(&mut shell, None, url, true).1, LinkDecision::Open);
+    }
+    assert_eq!(answer_link_disposition(&mut shell, None, OTHER, false).1, LinkDecision::Open);
+}
+
+#[test]
+fn transfer_reads_merge_new_keywords_before_the_write() {
+    use tools::fake;
+    let store = fake::store();
+    store.override_call(|calls| {
+        let call = &calls[0];
+        (call[0] == "Email/get" && call[1]["properties"] == json!(["id","mailboxIds","keywords"]))
+            .then(|| Ok(vec![json!([call[0], {"accountId":"a","state":"0",
+                "list":[{"id":"M1","mailboxIds":{"inbox":true},"keywords":{"$phishing":true}}]}, call[2]])]))
+    });
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+        host, Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "copy_messages", json!({"ids":[fake::message("M1")],"folder":"Archive"}));
+    assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+}
+#[test]
+fn late_observations_cannot_contaminate_the_new_chat_with_the_same_message() {
+    use tools::fake;
+    let mut message = fake::email("repeat", "inbox", "a@example.test", "b@example.test", "Remains open",
+        "2026-11-30T09:05:00Z", "Unchanged content", &[]);
+    message["keywords"] = json!({"$phishing":true});
+    let store = fake::store().email("a", message);
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    let call = ai::ToolCall { id: "open".into(), name: "read_message".into(),
+        args: json!({"id":fake::message("repeat")}), invalid: false };
+    let old_chat = shell.ai.log.chat_id.clone();
+    let delayed = tools::run_tool(&call, &ctx).unwrap().mail_sources;
+    shell.ai.new_chat();
+    store.client("a").call(json!([["Email/set",{"accountId":"a","update":{"repeat":{"keywords/$phishing":null}}},"clean"]])).unwrap();
+    mail_review_tool(&mut shell, &ctx, "read_message", call.args);
+    assert!(!shell.ai.accept_chat_observations(&old_chat, delayed));
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Browser(ANSWER_URL.into()));
+}
+
+#[test]
+fn thread_header_observation_remains_sticky_when_the_row_is_gone() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    let login = "thread-login";
+    let row = crate::unified::row_id(login, Some("account"), "root");
+    let id = MessageId { login: login.into(), account: "account".into(), id: "other-card".into() };
+    shell.ai.log.sources.track(id.clone());
+    shell.ai_note_thread_policy(&row, &[json!({"id":"other-card","keywords":{"$phishing":true}})]);
+    shell.ai_note_thread_policy(&row, &[json!({"id":"other-card","keywords":{}})]);
+    assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+}
+#[test]
+fn first_body_response_registers_the_flag_while_the_refetch_is_still_waiting() {
+    use tools::fake;
+    struct Capture(mpsc::Sender<tools::MailSources>);
+    impl tools::Host for Capture {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+        fn mail_prepared(&self, sources: tools::MailSources) { self.0.send(sources).unwrap(); }
+    }
+    let mut email = fake::email("slow-refetch", "inbox", "a@example.test", "b@example.test", "Original",
+        "2026-11-30T09:05:00Z", "Cut body", &[]);
+    email["keywords"] = json!({"$phishing":true});
+    email["bodyValues"]["1"]["isTruncated"] = json!(true);
+    let store = fake::store().email("a", email);
+    let (started, refetch) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let paused = std::sync::Mutex::new(paused);
+    store.override_call(move |calls| {
+        let call = &calls[0];
+        if call[0] != "Email/get" || call[1]["maxBodyValueBytes"] != jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES { return None; }
+        started.send(()).unwrap();
+        paused.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        Some(Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"slow-refetch","keywords":{},
+            "bodyValues":{"1":{"value":"Full body"}}}]},call[2]])]))
+    });
+    let (tx, rx) = mpsc::channel();
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(Capture(tx)),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let worker = ctx.clone();
+    let job = std::thread::spawn(move || tools::load_open_message(&worker,
+        ai::context::MessageRef { login: fake::LOGIN, account: "a", id: "slow-refetch" }));
+    refetch.recv_timeout(Duration::from_secs(5)).unwrap();
+    let snapshot = rx.try_recv();
+    ctx.signal.cancel();
+    resume.send(()).unwrap();
+    assert!(job.join().unwrap().is_err());
+    let mut shell = Shell::new(true);
+    shell.ai.event(AnswerEvent::MailContext(snapshot.expect("first response must precede the refetch")));
+    store.client("a").call(json!([["Email/set",{"accountId":"a","update":{"slow-refetch":{"keywords/$phishing":null}}},"clear"]])).unwrap();
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
 }

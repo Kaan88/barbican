@@ -776,6 +776,7 @@ impl Shell {
                 forwarding: e.forwarding, attachments: e.attachments(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
+            compose::assistant_origins(out.assistant_origins.clone());
             compose::restore_sub_address(e.sub_address.clone());
             crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };

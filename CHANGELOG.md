@@ -7,6 +7,11 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant links remember verified phishing flags, retry transient verification failures on the
+  next click, and ask before opening URLs from unverifiable sources. Assistant drafts retain
+  their source messages locally. Full-body loads stay with the original mailbox and use fresh
+  link policy.
+
 - Screen-reader link clicks use the assistant's verification step. Accessibility focus
   preserves unfinished prompts, and transcript updates reuse completed text while streaming.
 

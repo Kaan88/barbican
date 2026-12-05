@@ -1265,3 +1265,23 @@ Connection: close
         assert!(!is_message_attachment(&json!({"type": "application/pdf", "name": "a.pdf"})));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn clean_full_refetch_reopens_the_links_without_dropping_other_keywords() {
+    use serde_json::json;
+    let prior = json!({"id":"long","keywords":{"$phishing":true,"$seen":true},"__bodyLinksOff":true,
+        "htmlBody":[{"partId":"1","type":"text/html"}],"bodyValues":{"1":{"value":"cut","isTruncated":true}}});
+    let client = Client::fake("https://reader-clean.example.test", "a", &[], |calls| {
+        Ok(vec![json!(["Email/get",{"accountId":"a","list":[{"id":"long","keywords":{"$flagged":true},
+            "bodyValues":{"1":{"value":"<a href=\"https://example.test\">Full body</a>"}}}]},calls[0][2]])])
+    });
+    let (fresh, prepared) = fetch_full_body(&client, "long", &prior).unwrap();
+    assert_eq!(fresh["keywords"], json!({"$seen":true,"$flagged":true}));
+    assert!(!full_body_current(prepared, &fresh, false, false).links_off);
+    let mut cache = crate::bodycache::BodyCache::default();
+    cache.put("a", "long", prior);
+    cache.set_bodies("a", "long", &fresh);
+    let reopened = cache.get("a", "long").unwrap();
+    assert!(!full_body_current(crate::prepare_message_body(&reopened), &reopened, false, false).links_off);
+}

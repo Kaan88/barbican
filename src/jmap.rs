@@ -663,6 +663,16 @@ impl Client {
     }
 
     fn post_full_tracked(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
+        let result = self.post_transport(using, calls, status, attempted)?;
+        crate::assistant::tools::mail_observer::received(self, calls, &result["methodResponses"]);
+        let known = self.live.read().unwrap()["state"].as_str().map(String::from);
+        if let (Some(now), Some(known)) = (result["sessionState"].as_str(), known) {
+            if now != known { let _ = self.refresh_session_as(false); }
+        }
+        Ok(result)
+    }
+
+    fn post_transport(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
         let mut local_events;
         let calls = if calls.as_array().is_some_and(|list| list.iter().any(|call| call[0] == "CalendarEvent/set")) {
             local_events = calls.clone();
@@ -735,10 +745,6 @@ impl Client {
         }
         let v: Value = resp.json().map_err(e)?;
         trace(calls, &v);
-        let known = self.live.read().unwrap()["state"].as_str().map(String::from);
-        if let (Some(now), Some(known)) = (v["sessionState"].as_str(), known) {
-            if now != known { let _ = self.refresh_session_as(false); }
-        }
         if !v["methodResponses"].is_array() { return Err("Bad JMAP response".into()); }
         Ok(v)
     }
@@ -1610,7 +1616,10 @@ impl Client {
         if r[0][0] == "error" { return Err(method_error(&r[0][1])); }
         let message = &r[0][1]["list"][0];
         let values = message["bodyValues"].as_object().cloned().ok_or_else(|| "Message not found.".to_string())?;
-        let keywords = if message["id"] == id { message["keywords"].clone() } else { Value::Null };
+        if message["id"] != id || r[0][1]["accountId"].as_str().is_some_and(|account| account != self.account) {
+            return Err("The server returned another message for the full body.".into());
+        }
+        let keywords = message["keywords"].clone();
         Ok((values, keywords))
     }
 
@@ -2498,6 +2507,7 @@ impl Client {
         Err("The original draft kept changing. Try saving again.".into())
     }
     fn record_saved_draft(&self, op: &mut Operation, o: &Outgoing, id: &str) -> R<()> {
+        crate::assistant::draft_origins::store(self.login_key(), &self.account, id, &o.assistant_origins)?;
         if let Some(scope) = o.operation_scope.as_deref() {
             op.record(Phase::Saved(id.into()))?;
             crate::mail_operations::remember_unconfirmed_draft(self, scope, id)?;
@@ -3027,15 +3037,17 @@ pub fn refetch_body_request(account: &str, id: &str) -> Value {
 
 /// Replace a message's body values with the refetched ones and note the limit they were fetched at.
 pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keywords: Value) {
-    let flagged = m["keywords"]["$phishing"] == true || keywords["$phishing"] == true;
-    if !m["keywords"].is_object() || !keywords.is_object() {
-        m["__unknownBodyPolicy"] = json!(true);
+    if let Some(message) = m.as_object_mut() {
+        message.remove("__bodyLinksOff");
+        message.remove("__unknownBodyPolicy");
     }
-    m["keywords"] = keywords;
-    if flagged {
-        if !m["keywords"].is_object() { m["keywords"] = json!({}); }
-        m["keywords"]["$phishing"] = json!(true);
-        m["__bodyLinksOff"] = json!(true);
+    if let Some(fresh) = keywords.as_object() {
+        let mut merged = m["keywords"].as_object().cloned().unwrap_or_default();
+        merged.remove("$phishing");
+        merged.extend(fresh.clone());
+        m["keywords"] = Value::Object(merged);
+    } else {
+        m["__unknownBodyPolicy"] = json!(true);
     }
     m["bodyValues"] = Value::Object(values);
     m["__bodyLimit"] = json!(TRUNCATED_BODY_REFETCH_MAX_BYTES);
@@ -3152,6 +3164,7 @@ pub struct Outgoing {
     pub classification: Option<crate::classification::Label>,
     /// Extra keywords (tags) to set on the message.
     pub keywords: Vec<String>,
+    pub(crate) assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     /// Bulwark's From override ("Edit sender…", or the catch-all reply rewrite): the header
     /// From as (name, email), sent through the identity `from`. Also asked for as MAIL FROM.
     pub from_override: Option<(String, String)>,

@@ -37,6 +37,9 @@ else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k===
 // scrolling area inside the message can still move that way
 if(!fw&&conv&&!c&&!a&&SK.indexOf(k)>=0&&!inner(t,(k==='ArrowUp'||k==='PageUp'||k==='Home'||k===' '&&e.shiftKey)?-1:1))fw=true;
 if(!fw)return;e.preventDefault();post('key:'+(f?f._s:cur?cur._s:0)+':'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
+function input(e){if(e.isTrusted)post('input')}
+var INPUT=['pointerdown','pointerup','keydown','compositionstart','wheel'];
+INPUT.forEach(function(n){document.addEventListener(n,input,{passive:true,capture:true})});
 document.addEventListener('keydown',kd,true);
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
 var SK=['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '];
@@ -63,6 +66,7 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
 function fix(d,f){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
+INPUT.forEach(function(n){addL.call(d,n,input,{passive:true,capture:true})});
 addL.call(d,'keydown',function(e){kd(e,f)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
 addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);

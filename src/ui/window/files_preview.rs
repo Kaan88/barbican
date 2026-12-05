@@ -346,6 +346,7 @@ impl Shell {
     }
 
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
+        if event.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         match event {
             WebEvent::Key { name, mods, repeat: false }

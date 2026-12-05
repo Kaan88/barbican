@@ -615,6 +615,7 @@ impl Shell {
     pub(super) fn conv_merged(&mut self, cx: &mut Cx<'_, Msg>, open: &str, thread: Vec<Value>) {
         // still the same message on screen
         if self.reader.guard.current() != Some(open) || thread.is_empty() { return; }
+        self.ai_note_thread_policy(open, &thread);
         let quiet = std::mem::take(&mut self.rx.cards.quiet_merge);
         let reveal = if quiet {
             let old: HashSet<_> = self.reader.conv.iter().flat_map(|c| c.cards.iter().map(|k| k.id.as_str())).collect();
@@ -852,9 +853,12 @@ impl Shell {
             let session = client.clone();
             // the card's own login and account (`row_client`), as the open message's
             let row = self.row_client(&id);
+            let observe = self.ai_reader_observer();
             std::thread::spawn(move || {
                 let res = match &row {
-                    Some(c) => crate::msgload::fetch_for_open(c, &id, false).map(|(m, _)| { let p = crate::msgload::prepared_body(c, &id, &m); (m, p) }),
+                    Some(c) => crate::assistant::tools::mail_observer::reader(c, observe, || {
+                        crate::msgload::fetch_for_open(c, &id, false)
+                    }).map(|(m, _)| { let p = crate::msgload::prepared_body(c, &id, &m); (m, p) }),
                     None => Err("That account is not connected.".to_string()),
                 };
                 post::hop(move |sh, cx| {
@@ -891,6 +895,7 @@ impl Shell {
         let me = self.me();
         match res {
             Ok((m, prep)) => {
+                self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
                 if let Some(b) = self.reader.cards.get_mut(id) {
                     b.landed(m.clone(), &me, hide_inline);
                     b.head.avatar_sender.id = id.into();
@@ -921,6 +926,7 @@ impl Shell {
 
     /// What card page `tag` said.
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, show: u64, ev: WebEvent) {
+        if ev.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
@@ -933,7 +939,7 @@ impl Shell {
         let live_show = (w.owner.is_some() && w.seq == w.web.seq()).then_some(w.seq);
         if !card_input_current(&ev, show, live_show) { return; }
         match ev {
-            WebEvent::FileNavigationFailed(_) => {}
+            WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); }
             // the page fades in over the card's skeleton, as the open message's does (v29-list)
             WebEvent::Ready(n) => { let fade = cx.anim().animates(); w.web.reveal(n, fade); }
@@ -1068,7 +1074,6 @@ impl Shell {
             let images = self.rx.cards.images.contains(&id);
             let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
             let links_off = crate::ui::actions::links_off_at_open(&m, false);
-            self.ai_note_link_policy(&id, crate::assistant::tools::mail::message_links_off(&m));
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(links_off);
             w.seq = w.web.show(&html, script, &page_bg);
