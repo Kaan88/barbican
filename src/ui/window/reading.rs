@@ -7,9 +7,9 @@
 //! In the demo nothing leaves the process: a link, an unsubscribe, a receipt or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use super::*;
-use super::winmenu::WinMenu;
-use mdshared_ui::submenu::MarkedNode;
-use crate::ui::actions::{self, Do, Draft, Kind, Picker, RiskyAsk, RiskyPress, ThumbGuard};
+use super::winmenu::{PickerOwner, WinMenu};
+use mdshared_ui::submenu::{FolderPicker, FolderRow, MarkedNode};
+use crate::ui::actions::{self, Do, Draft, Kind, RiskyAsk, RiskyPress, ThumbGuard};
 use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
@@ -25,6 +25,8 @@ pub enum Pick {
     ComposeFormat(crate::ui::composer_format::Format),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
     File(crate::ui::files_page::Tool),
+    FileMove { login: String, keys: Arc<[String]>, to: String },
+    RuleFolder { key: String, editor: Arc<()>, folder: Option<String> },
     FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),
@@ -49,6 +51,7 @@ pub enum Cmd {
     Assistant,
     Mail(String),
     Move,
+    MoveTo { source: String, mailbox: String },
     CopyAccount,
     CopyFolders(crate::copymsg::Place),
     CopyTo(crate::copymsg::Dest),
@@ -114,7 +117,6 @@ pub struct Rx {
     /// The last action and how it went (the probes).
     pub last: String,
     pub draft: Option<Draft>,
-    pub picker: Option<Picker>,
     /// The tag picker's "New tag…" card, while it is up (`window/tag_new.rs`).
     pub tag_new: Option<super::tag_new::TagNew>,
     pub thumbs: ThumbGuard,
@@ -141,8 +143,6 @@ pub struct Rx {
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
     pub place: Option<Place>,
-    /// The picker's row under the pointer.
-    pub hover_pick: Option<usize>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
@@ -175,11 +175,6 @@ fn eml_export_trash_keeps_the_unified_row_when_email_ids_collide() {
     assert_eq!(owner.login_key(), b.login_key());
     assert_eq!(owner.account, "shared");
 }
-
-/// Where the picker's parts are.
-struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect, field: Rect }
-
-const PICK_ROW: f32 = 30.0;
 
 impl Shell {
     // ---------------- the HTML view ----------------
@@ -1174,7 +1169,9 @@ impl Shell {
             let (key, label) = if pinned { ("unpin", "Unpin") } else { ("pin", "Pin") };
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).enabled(enabled(key)).into());
         }
-        items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")).sep().into());
+        let move_row = items.len();
+        let move_item = Item::new(d(Cmd::Move), "&Move to…").icon(icons::MOVE_TO).enabled(enabled("move")).sep();
+        items.push(move_item.clone().into());
         let tag_row = items.len();
         items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
         items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into());
@@ -1193,6 +1190,7 @@ impl Shell {
         }
         let tags = if enabled("tag") { self.tag_rows(ids, from_list) } else { vec![] };
         Some(items.into_iter().enumerate().map(|(i, it)| {
+            if i == move_row { return self.move_picker_node(move_item.clone(), ids); }
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
             let node = MarkedNode::submenu(it, kids);
@@ -1211,6 +1209,7 @@ impl Shell {
         let mark_seen = message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true);
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         let mut tag_row = None;
+        let mut move_row = None;
         for t in overflow.iter().copied().chain([Tool::Move, Tool::Tag].into_iter().filter(|t| !overflow.contains(t))) {
             let cmd = match t {
                 Tool::Move => Cmd::Move,
@@ -1227,6 +1226,7 @@ impl Shell {
                 _ => t.label(),
             };
             let item = Item::new(d(cmd), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none());
+            if t == Tool::Move { move_row = Some((items.len(), item.clone())); }
             items.push(if t == Tool::Delete { item.danger() } else { item.into() });
         }
         let base_items = items.len();
@@ -1275,6 +1275,9 @@ impl Shell {
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
         let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
+            if let Some((_, item)) = move_row.as_ref().filter(|(row, _)| *row == i) {
+                return self.move_picker_node(item.clone(), &ids);
+            }
             let tag = tag_row == Some(i);
             let kids: Vec<MarkedNode<Pick>> = if tag { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
@@ -1430,10 +1433,13 @@ impl Shell {
             Cmd::Mail(a) => { if let Some(ids) = live { self.act(cx, ids, &a, expand); } }
             Cmd::Assistant => self.ai_toggle(cx),
             Cmd::Move => {
-                if let Some(ids) = live {
-                    self.set_menu_targets(ids.clone(), expand);
-                    self.open_picker_for(cx, ids, expand);
-                }
+                let targets = if !expand && live.is_none() { still_here(&ids, |id| self.card_is_here(id)) } else { live };
+                if let Some(ids) = targets { self.open_picker_for(cx, ids, expand); }
+            }
+            Cmd::MoveTo { source, mailbox } => {
+                let action = super::reader_actions::move_in(&source, &mailbox);
+                if let Some(ids) = live { self.act(cx, ids, &action, expand); }
+                else if !expand { self.card_act(cx, ids, &action); }
             }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
@@ -1448,8 +1454,8 @@ impl Shell {
             Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
             Cmd::Files(index) => self.reader_files(cx, reader_id, index),
             Cmd::SaveFile(file, account, draft, parent) => self.reader_save_file(reader_id, file, account, draft, parent),
-            Cmd::Rules => self.reader_rules(cx, reader_id, None),
-            Cmd::RuleFolders(kind) => self.reader_rules(cx, reader_id, Some(kind)),
+            Cmd::Rules => self.reader_rules(cx, reader_id),
+            Cmd::RuleFolders(_) => {}
             Cmd::SaveRule(rule) => self.save_reader_rule(cx, reader_id, rule),
             Cmd::BlockSender => self.ask_block_sender(cx, reader_id),
             Cmd::AddSender => self.add_message_sender(cx, reader_id),
@@ -1476,40 +1482,64 @@ impl Shell {
         self.open_picker_for(cx, ids, from_list);
     }
 
-    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
-        if ids.is_empty() || (!expand && !self.reader_shown()) { return; }
-        if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
-            self.status = error.into();
-            return cx.request_redraw_all();
+    pub(super) fn move_picker_node(&self, item: Item<Pick>, ids: &[String]) -> MarkedNode<Pick> {
+        if item.enabled {
+            if let Ok(Some(picker)) = self.message_move_picker(ids) {
+                return MarkedNode::folder_picker(item, picker);
+            }
         }
-        // the folders of the messages' own account: another account's rows (a unified row of
-        // another login or a shared account) move only among that account's folders
-        let groups = super::reader_actions::by_source(&ids);
+        MarkedNode::new(item)
+    }
+
+    fn message_move_picker(&self, ids: &[String]) -> Result<Option<FolderPicker<Pick>>, String> {
+        let groups = super::reader_actions::by_source(ids);
         if groups.len() > 1 {
-            self.status = "These messages are in different accounts. Move them one account at a time.".into();
-            return cx.request_redraw_all();
+            return Err("These messages are in different accounts. Move them one account at a time.".into());
         }
         let source = groups.into_iter().next().map(|g| g.0).unwrap_or_default();
         let (rows, current): (Vec<(String, String, i32, &'static str)>, String) = if source.is_empty() {
             (mail::folder_rows().iter().filter(|f| !mail::is_virtual_folder(&f.id))
                 .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect(), self.open.clone().unwrap_or_default())
         } else {
-            if let Err(why) = self.write_client(&ids) { self.status = why; return cx.request_redraw_all(); }
-            let Some(list) = crate::unified::row_boxes(&ids[0]) else { return self.picker_after_folders(cx, ids, expand) };
+            self.write_client(ids)?;
+            let Some(list) = crate::unified::row_boxes(&ids[0]) else { return Ok(None) };
             let shared = crate::shared_mail::is_shared(&ids[0]);
             let rows = mail::source_folder_rows(&list).into_iter()
-                .filter(|(id, ..)| !shared || list.iter().any(|b| b["id"] == id.as_str() && crate::shared_mail::may_add(b)))
+                .filter(|(id, ..)| !mail::is_virtual_folder(id) && (!shared || list.iter().any(|b| b["id"] == id.as_str() && crate::shared_mail::may_add(b))))
                 .map(|(id, name, depth, icon)| (id, name, depth, folder_icon(icon))).collect();
             let current = self.open.as_deref().filter(|id| super::reader_actions::write_source(id) == source)
                 .map(crate::unified::real_id).unwrap_or_default().to_string();
             (rows, current)
         };
-        self.rx.hover_pick = None;
-        self.fm.moving_folder = None;
-        let mut p = Picker::new(&rows, &current, ids);
-        p.source = source;
-        p.expand = expand;
-        self.rx.picker = Some(p);
+        let destination = |mailbox| Pick::Do(Cmd::MoveTo { source: source.clone(), mailbox });
+        Ok(Some(folder_picker(rows.into_iter().map(|(id, name, depth, icon)| {
+            FolderRow::new(destination(id), name, depth as usize).with_icon(icon)
+        }), Some(&destination(current)))))
+    }
+
+    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
+        if ids.is_empty() || (!expand && !self.reader_shown()) { return; }
+        if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
+            self.status = error.into();
+            return cx.request_redraw_all();
+        }
+        let picker = match self.message_move_picker(&ids) {
+            Ok(Some(picker)) => picker,
+            Ok(None) => return self.picker_after_folders(cx, ids, expand),
+            Err(error) => { self.status = error; return cx.request_redraw_all(); }
+        };
+        let owner = if expand { PickerOwner::Other } else { PickerOwner::Reader };
+        let anchor = self.reader.tool_rect(Tool::Move).unwrap_or_else(|| {
+            let content = self.frame(cx).content;
+            Rect::new(content.cx(), content.cy() - 100.0, 0.0, 0.0)
+        });
+        let label = if ids.len() == 1 { "Move 1 message to".into() } else { format!("Move {} messages to", ids.len()) };
+        self.set_menu_targets(ids, expand);
+        self.open_folder_popup(cx, Item::new(Pick::Do(Cmd::Move), label).icon(icons::MOVE_TO), picker, anchor, owner);
+    }
+
+    pub(super) fn open_folder_popup(&mut self, cx: &mut Cx<'_, Msg>, item: Item<Pick>, picker: FolderPicker<Pick>, anchor: Rect, owner: PickerOwner) {
+        self.menu = Some(WinMenu::picker(item, picker, anchor, owner, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
@@ -1537,100 +1567,19 @@ impl Shell {
         });
     }
 
-    /// The picker's choice: the messages move there.
-    fn picker_move(&mut self, cx: &mut Cx<'_, Msg>) {
-        // nothing chosen (the filter matches nothing): the picker stays and nothing moves
-        if self.rx.picker.as_ref().is_none_or(|p| p.chosen().is_none()) { return; }
-        let Some(p) = self.rx.picker.take() else { return };
-        // a folder moved (the sidebar's Move to), or messages
-        if let Some(id) = self.fm.moving_folder.take() {
-            if let Some(to) = p.chosen().cloned() { self.move_folder(cx, &id, &to); }
-            return cx.request_redraw_all();
-        }
-        // a folder of the account the picker was built for (`act_in` checks it is the rows')
-        if let Some(to) = p.chosen().cloned() { let a = super::reader_actions::move_in(&p.source, &to); self.act(cx, p.ids, &a, p.expand); }
-        cx.request_redraw_all();
-    }
-
-    fn picker_geo(&self, cx: &Cx<'_, Msg>) -> Option<PickerGeo> {
-        let p = self.rx.picker.as_ref()?;
-        let f = self.frame(cx);
-        // a flyout under the toolbar's Move button (the mock: 300 wide, 12 px padding, a small heading,
-        // the folders up to 260 px high, a rule and Cancel / Move); without the button it is centred
-        let w = 300.0f32.min(f.content.w - 24.0);
-        let shown = p.shown();
-        let rows_h = (shown.len() as f32 * PICK_ROW).min(260.0);
-        let h = (12.0 + 16.0 + 8.0 + 28.0 + 8.0 + rows_h + 8.0 + 1.0 + 8.0 + 28.0 + 12.0).min(f.content.h - 24.0);
-        let panel = match self.reader.tool_rect(Tool::Move) {
-            Some(b) => Rect::new((b.x - 62.0).clamp(f.content.x + 8.0, (f.content.right() - w - 8.0).max(f.content.x + 8.0)), b.bottom() + 5.0, w, h),
-            None => Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - h / 2.0).round(), w, h),
-        };
-        let list = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0 + 28.0 + 8.0, panel.w - 24.0, rows_h);
-        let rows = shown.iter().enumerate().map(|(j, i)| (*i, Rect::new(list.x, list.y + j as f32 * PICK_ROW - p.scroll, list.w, PICK_ROW)))
-            .filter(|(_, r)| r.bottom() > list.y && r.y < list.bottom()).collect();
-        let ok = Rect::new(panel.right() - 12.0 - 64.0, panel.bottom() - 12.0 - 28.0, 64.0, 28.0);
-        let cancel = Rect::new(ok.x - 8.0 - 76.0, ok.y, 76.0, 28.0);
-        let field = Rect::new(panel.x + 12.0, panel.y + 12.0 + 16.0 + 8.0, panel.w - 24.0, 28.0);
-        Some(PickerGeo { panel, list, rows, cancel, ok, field })
-    }
-
-    fn picker_field(&self, g: &PickerGeo, scale: f32) -> mdshared_ui::textfield::FieldArea {
-        let text = Rect::new(g.field.x + 32.0, g.field.y, g.field.w - 44.0, g.field.h);
-        let hit = mdshared_ui::textfield::FieldHit { area: text, face: Face::Ui, size: self.m.text, scale };
-        mdshared_ui::textfield::FieldArea::new(g.field, hit)
-    }
-
-    pub(super) fn picker_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
-        let Some(g) = self.picker_geo(cx) else { return false };
-        let area = self.picker_field(&g, cx.scale());
-        let Some(p) = self.rx.picker.as_mut() else { return false };
-        p.filter_input.on_timer(cx, &mut p.filter, area, name).taken()
-    }
-
-    fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
-        let Some(g) = self.picker_geo(cx) else { return };
-        let area = self.picker_field(&g, p.scale);
-        let Some(pk) = self.rx.picker.as_mut() else { return };
-        let pal = self.col.pal;
-        let m = self.m;
-        let (w, h) = cx.size();
-        crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
-        p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
-        let n = pk.ids.len();
-        let title = match &self.fm.moving_folder {
-            Some(id) => format!("Move \u{201c}{}\u{201d} to", self.tree.label(&Key::Folder(id.clone()))),
-            None if n == 1 => "Move 1 message to".to_string(),
-            None => format!("Move {n} messages to"),
-        };
-        p.text(Face::Ui, m.text_small, g.panel.x + 12.0, g.panel.y + 12.0 + 8.0, &title, pal.muted, g.panel.w - 24.0);
-        p.fill(Rect::new(g.panel.x + 12.0, g.list.bottom() + 8.0, g.panel.w - 24.0, 1.0), pal.line);
-        // the filter field (always the keyboard's): icon, text, caret
-        p.frame(g.field, 6.0, pal.field, pal.accent);
-        p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
-        p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
-        let colors = mdshared_ui::textfield::FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
-        pk.filter.draw_highlighted(p, area.text().area, Face::Ui, m.text, &colors, crate::ui::selection::highlight(&pal, false), "Find a folder", true, crate::ui::caret::on(true, g.field));
-        let clip = p.clip(g.list);
-        let sel = pk.chosen().and(pk.outline.selected_index());
-        for (i, r) in &g.rows {
-            let row = &pk.outline.visible()[*i];
-            if sel == Some(*i) {
-                p.rbox(r.inset(1.0), m.radius, pal.on);
-                p.rbox(Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, pal.accent);
-            } else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
-            let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
-            let flat = !pk.filter.text().trim().is_empty();
-            let x = r.x + 10.0 + if flat { 0.0 } else { row.depth as f32 * m.indent };
-            // a folder with folders in it has its chevron (a click on it folds)
-            if row.has_children && !flat { p.icon(if row.expanded { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, x + 6.0, r.cy(), pal.muted); }
-            if !icon.is_empty() { p.icon(icon, m.icon, x + 8.0 + 14.0, r.cy(), pal.text); }
-            p.text(Face::Ui, m.text, x + 24.0 + 14.0, r.cy(), &name, pal.text, r.right() - x - 44.0);
-        }
-        p.restore(clip);
-        for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
-            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), disabled: label == "Move" && sel.is_none(), ..Default::default() });
-        }
-        pk.filter_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
+    fn folder_picker_state(&self) -> Option<Value> {
+        let (_, menu) = self.menu.as_ref()?.folder_level()?;
+        let shown = menu.items.iter().enumerate().filter(|(i, it)| it.enabled && menu.is_shown(*i));
+        let chosen = menu.hover.and_then(|i| menu.items.get(i)).and_then(|it| picker_destination(&it.id));
+        let source = menu.items.iter().find_map(|it| match &it.id {
+            Pick::Do(Cmd::MoveTo { source, .. }) => Some(source.as_str()),
+            _ => None,
+        }).unwrap_or_default();
+        Some(json!({
+            "ids": self.rx.menu_for, "chosen": chosen, "source": source, "filter": menu.query(),
+            "names": shown.clone().map(|(_, it)| &it.label).collect::<Vec<_>>(),
+            "rows": shown.filter_map(|(_, it)| picker_destination(&it.id)).collect::<Vec<_>>(),
+        }))
     }
 
     // ---------------- the composer placeholder ----------------
@@ -1666,7 +1615,6 @@ impl Shell {
     /// The picker and the composer placeholder over the window (after the content, before the menu).
     pub(super) fn draw_modals(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         self.draw_tag_new(cx, p);
-        self.draw_picker(cx, p);
         self.draw_draft(cx, p);
         self.draw_risky(cx, p);
         let (w, h) = cx.size();
@@ -1770,77 +1718,7 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        let Some(g) = self.picker_geo(cx) else { return false };
-        let area = self.picker_field(&g, cx.scale());
-        if let Some(p) = self.rx.picker.as_mut() {
-            let field_event = match event {
-                Event::Key(k) => match k.name {
-                    Some(KeyName::Enter | KeyName::Escape | KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown) => false,
-                    Some(KeyName::Left | KeyName::Right | KeyName::Home | KeyName::End) => !p.filter.is_empty() || k.mods.shift,
-                    _ => true,
-                },
-                _ => true,
-            };
-            if p.filter_input.menu_open() || field_event {
-                let out = p.filter_input.on_event(cx, &mut p.filter, area, true, event);
-                if out == FieldOutcome::Edited { p.refilter(); }
-                if out.taken() { return true; }
-            }
-            if let Event::PointerMove { x, y } = *event {
-                cx.set_cursor(if g.field.contains(x, y) { Cursor::Text } else { Cursor::Default });
-            }
-        }
-        match event {
-            Event::PointerMove { x, y } => {
-                self.rx.hover_pick = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)).map(|(i, _)| *i);
-            }
-            Event::Press { x, y, button: Button::Right, .. } if !g.panel.contains(*x, *y) => {
-                self.rx.picker = None;
-            }
-            Event::Press { x, y, clicks, button: Button::Left } => {
-                if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
-                else if g.ok.contains(*x, *y) { self.picker_move(cx); }
-                else if let Some((i, r)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
-                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.text().trim().is_empty())));
-                    if let (Some(p), Some((id, kids, depth, tree))) = (self.rx.picker.as_mut(), id) {
-                        let chev = r.x + 10.0 + depth as f32 * self.m.indent;
-                        if kids && tree && *x < chev + 14.0 { p.outline.toggle(&id); } else { p.outline.select(&id); }
-                    }
-                    if *clicks == 2 { self.picker_move(cx); }
-                }
-            }
-            Event::Wheel { dy, .. } => {
-                if let Some(p) = self.rx.picker.as_mut() {
-                    let max = (p.shown().len() as f32 * PICK_ROW - g.list.h).max(0.0);
-                    p.scroll = (p.scroll - dy).clamp(0.0, max);
-                }
-            }
-            Event::Key(k) => match &k.name {
-                Some(KeyName::Escape) => self.rx.picker = None,
-                Some(KeyName::Enter) if !k.repeat => self.picker_move(cx),
-                Some(n) => {
-                    let key = match n {
-                        KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
-                        KeyName::Left => outline::Key::Left, KeyName::Right => outline::Key::Right, KeyName::PageUp => outline::Key::PageUp, KeyName::PageDown => outline::Key::PageDown,
-                        _ => return true,
-                    };
-                    let page = (g.list.h / PICK_ROW) as usize;
-                    if let Some(p) = self.rx.picker.as_mut() {
-                        p.step(key, page);
-                        if let Some(j) = p.chosen_pos() {
-                            let top = j as f32 * PICK_ROW;
-                            if top < p.scroll { p.scroll = top; }
-                            if top + PICK_ROW > p.scroll + g.list.h { p.scroll = top + PICK_ROW - g.list.h; }
-                        }
-                    }
-                }
-                None => {}
-            },
-            Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
-            _ => return false,
-        }
-        cx.request_redraw_all();
-        true
+        false
     }
 
     // ---------------- the pane's parts ----------------
@@ -2179,7 +2057,7 @@ impl Shell {
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
             "tag_new": self.rx.tag_new.as_ref().map(|t| json!({"name": t.field.text(), "error": t.error, "ids": t.ids.len()})),
-            "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "source": p.source, "names": p.outline.visible().iter().map(|r| p.names.get(&r.id).map(|n| n.0.clone()).unwrap_or_default()).collect::<Vec<_>>(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
+            "picker": self.folder_picker_state(),
             "menu": self.menu.as_ref().map(|m| m.root().items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
             "links": self.rx.links,
             "folder_counts": counts,
@@ -2254,7 +2132,7 @@ impl Shell {
             }
             "menu-pick" if matches!(self.menu, Some(WinMenu::Tree(..))) => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
-                match m.pick_label(rest, std::time::Instant::now()) {
+                match m.pick_label(rest) {
                     Some(Some(p)) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
                     Some(None) => { cx.request_redraw_all(); "ok submenu".into() },
                     None => format!("no item {rest}"),
@@ -2279,13 +2157,19 @@ impl Shell {
             }
             "picker" => match rest {
                 "" => { self.open_picker(cx, false); "ok".into() }
-                "move" => { self.picker_move(cx); format!("ok {}", self.rx.last) }
-                "cancel" => { self.rx.picker = None; cx.request_redraw_all(); "ok".into() }
-                id => match self.rx.picker.as_mut() {
-                    Some(p) if p.outline.contains(&id.to_string()) => { p.outline.select(&id.to_string()); cx.request_redraw_all(); "ok".into() }
-                    Some(_) => format!("no folder {id} in the picker"),
-                    None => "no picker (picker opens it)".into(),
-                },
+                "move" => {
+                    if self.menu.as_ref().and_then(WinMenu::folder_level).is_none() { return Some("no folder picker".into()); }
+                    self.menu_key(cx, &KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false });
+                    format!("ok {}", self.rx.last)
+                }
+                "cancel" if self.menu.as_ref().and_then(WinMenu::folder_level).is_some() => { self.menu = None; cx.request_redraw_all(); "ok".into() }
+                id => {
+                    let Some(WinMenu::Tree(c, _)) = self.menu.as_mut() else { return Some("no picker (picker opens it)".into()) };
+                    let Some(level) = c.folder_picker_level() else { return Some("no folder picker".into()) };
+                    let row = c.menu(level).and_then(|m| m.items.iter().position(|it| picker_destination(&it.id) == Some(id)));
+                    if row.is_some_and(|i| c.highlight(level, i)) { cx.request_redraw_all(); "ok".into() }
+                    else { format!("no folder {id} in the picker") }
+                }
             },
             "move" => {
                 let to = rest.trim();
@@ -2594,4 +2478,18 @@ fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
     assert!(full_body_owner(&a, "same-id", &a, "same-id"));
     assert!(!full_body_owner(&a, "same-id", &b, "same-id"));
     assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
+}
+pub(super) fn folder_picker(rows: impl IntoIterator<Item = FolderRow<Pick>>, current: Option<&Pick>) -> FolderPicker<Pick> {
+    FolderPicker::new(rows, current, "Find a folder").fold_diacritics(true)
+}
+
+fn picker_destination(pick: &Pick) -> Option<&str> {
+    match pick {
+        Pick::Do(Cmd::MoveTo { mailbox, .. }) => Some(mailbox),
+        Pick::Do(Cmd::CopyTo(dest)) => Some(&dest.mailbox),
+        Pick::RuleFolder { folder, .. } => folder.as_deref(),
+        Pick::FileMove { to, .. } => Some(to),
+        Pick::Folder(_, super::folder_menu::FCmd::MoveTo(_, dest)) => Some(dest),
+        _ => None,
+    }
 }

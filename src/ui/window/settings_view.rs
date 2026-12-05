@@ -495,6 +495,28 @@ impl Shell {
     }
 
     /// A row's button.
+    fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        let Some(page) = self.settings_page.as_ref() else { return };
+        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.into(); return; }
+        let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
+            .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
+        let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
+        let pick = |folder| Pick::RuleFolder { key: key.to_owned(), editor: editor.clone(), folder };
+        let rows = choices.into_iter().map(|(id, label)| {
+            mdshared_ui::submenu::FolderRow::new(pick(Some(id)), label, 0).with_icon(icons::FOLDER)
+        });
+        self.open_folder_popup(cx, Item::new(pick(None), "Folder"), super::reading::folder_picker(rows, None),
+            anchor, super::winmenu::PickerOwner::Other);
+    }
+
+    pub(super) fn settings_rule_folder(&mut self, cx: &mut Cx<'_, Msg>, key: &str, editor: &Arc<()>, folder: &str) {
+        if self.view != RailItem::Settings { return; }
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules") else { return };
+        let changed = page.srv.as_ref().and_then(|cache| cache.lock().ok())
+            .is_some_and(|mut cache| crate::rule_settings::choose_folder(&mut cache, key, editor, folder));
+        if changed { page.load(); cx.request_redraw_all(); }
+    }
+
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         if let Some(result) = self.settings_page.as_mut().and_then(|p| p.edit_other_addresses(key)) {
             self.status = result.err().unwrap_or_default();
@@ -568,6 +590,7 @@ impl Shell {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
             }
+            k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
                 if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.into(); return; }

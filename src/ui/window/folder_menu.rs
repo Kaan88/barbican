@@ -18,7 +18,6 @@ use super::*;
 use super::winmenu::WinMenu;
 use mdshared_ui::submenu::MarkedNode;
 use crate::dnd::{self as mdnd, MailDrop};
-use crate::ui::actions;
 use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
@@ -33,6 +32,7 @@ pub enum FCmd {
     NewFolder(Option<String>),
     Rename(String),
     Move(String),
+    MoveTo(String, String),
     Empty(String),
     Delete(String),
     TagRename(String),
@@ -119,8 +119,6 @@ pub struct FolderUi {
     /// A press on a row of a selection of several: the click it is, held until the release
     /// (a drag takes the whole selection).
     deferred: Option<usize>,
-    /// The folder the Move picker moves (None: the picker moves messages).
-    pub moving_folder: Option<String>,
     /// The id of the next folder the demo makes.
     demo_next: u32,
     pub transfer: Option<super::mail_transfer::Job>,
@@ -299,7 +297,8 @@ impl Shell {
                 let name = self.tree.label(&Key::Tag(id.clone()));
                 self.start_rename(cx, Key::Tag(id.clone()), Naming::Tag(id), &name);
             }
-            FCmd::Move(id) => self.open_folder_picker(cx, &id),
+            FCmd::Move(id) => self.open_folder_picker(cx, login, &id),
+            FCmd::MoveTo(id, to) => self.move_folder(cx, &id, &to),
             FCmd::TagColours(id) => self.tag_colours(cx, &id),
             FCmd::TagColour(id, colour) => {
                 let mut defs = crate::tags::defs();
@@ -507,7 +506,7 @@ impl Shell {
 
     /// The Move picker over the folders `id` may go to: not itself or its subfolders, not where
     /// it is (its parent's other children stay), and "Top level" unless it is there.
-    fn open_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    fn open_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, login: &str, id: &str) {
         let list = mail::mailboxes();
         let gone: HashSet<String> = crate::folders::subtree(&list, id).into_iter().collect();
         let parent = list.iter().find(|m| m["id"] == id).and_then(|m| m["parentId"].as_str()).unwrap_or("").to_string();
@@ -515,10 +514,14 @@ impl Shell {
         if !parent.is_empty() { rows.push((TOP.to_string(), "Top level".to_string(), 0, icons::FOLDER)); }
         rows.extend(mail::folder_rows().iter().filter(|f| !gone.contains(&f.id) && !mail::is_virtual_folder(&f.id))
             .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))));
-        self.rx.hover_pick = None;
-        self.rx.picker = Some(actions::Picker::new(&rows, &parent, vec![]));
-        self.fm.moving_folder = Some(id.to_string());
-        cx.request_redraw_all();
+        let destination = |to| Pick::Folder(login.into(), FCmd::MoveTo(id.into(), to));
+        let picker = super::reading::folder_picker(rows.into_iter().map(|(to, name, depth, icon)| {
+            mdshared_ui::submenu::FolderRow::new(destination(to), name, depth as usize).with_icon(icon)
+        }), Some(&destination(parent)));
+        let title = format!("Move “{}” to", self.tree.label(&Key::Folder(id.into())));
+        let anchor = Rect::new(self.fm.folder_menu_at.0, self.fm.folder_menu_at.1, 0.0, 0.0);
+        self.open_folder_popup(cx, Item::new(Pick::Folder(login.into(), FCmd::Move(id.into())), title).icon(icons::MOVE_TO),
+            picker, anchor, super::winmenu::PickerOwner::Other);
     }
 
     /// The picker's choice for a folder: it moves there (`TOP`: to the top level).

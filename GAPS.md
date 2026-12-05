@@ -1,37 +1,42 @@
 # Parity gaps vs Bulwark
 
 mdmail serves one person using their own Stalwart accounts. Team and organisation features, and the
-work the owner deferred, are archived in [docs/ARCHIVE.md](docs/ARCHIVE.md). This file lists only
-what is still open for one owner with a few own accounts.
+work the owner deferred, are archived in [docs/ARCHIVE.md](docs/ARCHIVE.md). The gaps below focus on
+one owner with a few accounts.
 
-[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-05 it reads 236 done, 12
-partial, 53 deferred and 60 wont-do.
+[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-05 it reads 237 done, 11
+partial, 54 deferred and 59 wont-do.
 
 ## Open
 
 1. **Rich composer (L).** Formatting, links, inline images and pasted images in the composer on the
    toolkit, and an editing path for rich external drafts with CID parts [N-004, G-058]. Planned;
    waits for the toolkit IME part.
-2. **Visual signature editor (S).** Signatures are edited as sanitised HTML source today [G-024].
-   Planned with the rich composer.
-3. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
+2. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
    existing hardware input guard [AI-M13].
-4. **Menu and focus adoption (M).** Move still needs the toolkit's filterable folder picker
-   [T-003]. Tag and Copy use rich cascades. Address overflow passed the Set as primary and two-step
-   Delete probes against loopback Stalwart [T-005]. Calendar forms use the toolkit's dropdown
-   dismissal and repeat handling. TextArea hosts the composer edit, spelling and writing menus,
-   and the palette uses the toolkit's query edit menu [T-007]. The configured TextArea popup
-   needs a high-contrast highlight setting. Its stock-menu accessor does not expose the configured
-   popup.
-5. **Windows IME hand check (S).** The composer receives preedit events. Composition, candidate
-   placement and the caret still need a real Windows IME run [G-091].
-6. **Polish font pass (S).** Side-by-side font sizes and weights against Bulwark, per view, redone
-   through the hidden automation channel (`drive.ps1` is not allowed any more).
-7. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
+3. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
    download and install still need an end-to-end run [G-087, G-088], including the Hub quit signal.
    The parity file marks the two rows deferred; the work is still wanted.
+
+The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
+accessor does not expose the configured popup [T-007].
+
+## Completed
+
+- **Filterable folder destinations [T-003].** Message Move and Copy to account use the toolkit
+  folder picker, including the list and reader cascades. Folder reparenting, Files Move and mail
+  rule destinations use it too. Searches match accented names with or without diacritics.
+  Reopening the same destination level in a cascade restores its query.
+
+## Future todos (owner decisions, 2026-12-05)
+
+- **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
+  sanitised HTML source.
+- **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
+  geometry with a real Windows IME.
+- **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
 ## Archived and deferred
 

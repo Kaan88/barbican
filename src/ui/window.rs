@@ -261,6 +261,8 @@ pub struct Shell {
     search: FramedField,
     search_input: FieldInput,
     menu_filter_input: FieldInput,
+    folder_picker_input: mdshared_ui::submenu::FolderPickerInput,
+    folder_picker_key: Option<KeyName>,
     /// The search's dropdown and Filters panel (`searching`).
     sx: SearchUi,
     over_clear: bool,
@@ -490,6 +492,10 @@ impl Shell {
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: crate::ui::textin::input("mdmail.field.search"),
             menu_filter_input: crate::ui::textin::input("mdmail.field.menu-filter"),
+            folder_picker_input: mdshared_ui::submenu::FolderPickerInput::new(
+                crate::ui::textin::input(FOLDER_PICKER_TIMER), winmenu::TIMER,
+            ),
+            folder_picker_key: None,
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,
@@ -2061,10 +2067,8 @@ impl Shell {
     }
 
     fn dismiss_reader_overlays(&mut self) {
-        self.menu = None;
-        if self.rx.picker.as_ref().is_some_and(|p| !p.expand) && self.fm.moving_folder.is_none() {
-            self.rx.picker = None;
-            self.rx.hover_pick = None;
+        if self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) != Some(winmenu::PickerOwner::Other) {
+            self.menu = None;
         }
         self.rx.draft = None;
         self.rx.code = None;
@@ -2428,7 +2432,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
+            modal: self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner).is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2463,6 +2467,57 @@ impl Shell {
         self.reader.release();
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
         cx.request_redraw_all();
+    }
+
+    fn folder_picker_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        use mdshared_ui::submenu::Outcome;
+        if self.folder_picker_input.take_dismiss_release(event) { return true; }
+        match event {
+            Event::Key(k) if !k.repeat => self.folder_picker_key = None,
+            Event::Key(k) if self.folder_picker_key.is_some() && k.name == self.folder_picker_key => return true,
+            Event::Focus(false) => self.folder_picker_key = None,
+            _ => {}
+        }
+        let Some(winmenu::WinMenu::Tree(cascade, state)) = self.menu.as_mut() else { return false };
+        if cascade.folder_picker_level().is_none() { return false; }
+        let standalone = state.standalone.is_some();
+        let out = self.folder_picker_input.on_event(cx, cascade, event);
+        let level_closed = cascade.folder_picker_level().is_none();
+        let key = match event { Event::Key(k) => k.name.clone(), _ => None };
+        match out {
+            Outcome::Chosen(pick) => {
+                self.folder_picker_key = key;
+                if cascade.keeps_open() { self.menu_keep(cx, pick); } else { self.menu_chose(cx, pick); }
+            }
+            Outcome::Close | Outcome::Outside => {
+                self.menu = None;
+                if matches!(event, Event::Press { button: Button::Right, .. }) && !standalone {
+                    self.mlist.set_ctx(None);
+                    return false;
+                }
+            }
+            Outcome::Ignored if key == Some(KeyName::Tab) => {
+                self.menu = None;
+                self.folder_picker_key = key;
+                if let Event::Key(k) = event {
+                    self.focus.key_used();
+                    self.focus.tab(k.mods.shift);
+                }
+                cx.request_redraw_all();
+            }
+            _ if standalone && level_closed => {
+                self.folder_picker_key = key;
+                self.menu = None;
+                cx.request_redraw_all();
+            }
+            Outcome::Ignored => {
+                return matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. } | Event::Release { .. })
+                    || standalone && matches!(event, Event::Wheel { .. });
+            }
+            _ => {}
+        }
+        if matches!(event, Event::PointerMove { .. }) { self.drop_hover(cx); }
+        !matches!(event, Event::Resize { .. } | Event::Scale(_) | Event::Focus(false))
     }
 
     fn menu_filter_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -2676,6 +2731,11 @@ impl Shell {
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::FileMove { login, keys, to } => return self.files_picker_move(cx, &login, &keys, &to),
+            Pick::RuleFolder { key, editor, folder } => {
+                if let Some(folder) = folder { self.settings_rule_folder(cx, &key, &editor, &folder); }
+                return;
+            }
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
@@ -3081,8 +3141,8 @@ impl Shell {
     /// The search field's first refusal of an event; true when it took it.
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
     fn non_reader_modal(&self) -> bool {
-        self.fm.ask.is_some() || self.fm.moving_folder.is_some() || self.ov.modal() || self.admin_modal()
-            || self.rx.picker.as_ref().is_some_and(|p| p.expand)
+        self.fm.ask.is_some() || self.ov.modal() || self.admin_modal()
+            || self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other)
     }
 
     fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
@@ -3132,6 +3192,11 @@ impl Shell {
         if self.reader_seen_menu_needs_refresh() { cx.request_redraw_all(); }
         self.refresh_files_preview_undo();
         self.load_copy_children(cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.sync_picker_query();
+            if menu.folder_level().is_some() { self.menu_filter_input.cancel(); }
+        }
+        if !matches!(self.menu, Some(winmenu::WinMenu::Tree(..))) { self.folder_picker_input.cancel(cx); }
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
         if let Some(composer) = &mut self.composer { composer.sync_formatted_body(); }
@@ -3180,6 +3245,10 @@ impl Shell {
     /// The input method follows the caret, including geometry changes while focus stays put.
     /// The host ignores duplicate rectangles and reapplies them when the window's scale changes.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.menu.as_ref().and_then(winmenu::WinMenu::folder_level).is_some() {
+            self.ime = None;
+            return;
+        }
         let rich = self.composer.as_ref().is_some_and(|c| c.rich_body_active());
         let rich_has_input = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
             && cx.focused() && self.view == RailItem::Mail && self.menu.is_none()
@@ -4593,7 +4662,7 @@ impl App for Shell {
         let assistant_key = matches!(event, Event::Key(_)) && self.focus.is_focused(Fid::Assistant);
         let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
         if let Event::Key(k) = &event {
-            if escape && self.menu.is_some() {
+            if escape && self.menu.as_ref().is_some_and(|menu| menu.folder_level().is_none()) {
                 if !self.menu_filter_event(cx, &event) { self.menu_key(cx, k); }
                 self.after(cx);
                 return;
@@ -4608,6 +4677,7 @@ impl App for Shell {
                 return;
             }
         }
+        if self.folder_picker_event(cx, &event) { self.after(cx); return; }
         if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
@@ -4965,7 +5035,14 @@ impl App for Shell {
             return;
         }
         // a cascade's submenu: the pointer rested
-        if name == winmenu::TIMER {
+        if matches!(name, winmenu::TIMER | FOLDER_PICKER_TIMER) {
+            if let Some(winmenu::WinMenu::Tree(cascade, _)) = self.menu.as_mut() {
+                if cascade.folder_picker_level().is_some() {
+                    self.folder_picker_input.on_timer(cx, cascade, name);
+                    return self.after(cx);
+                }
+            }
+            if name == FOLDER_PICKER_TIMER { return; }
             let now = std::time::Instant::now();
             if let Some(m) = self.menu.as_mut() {
                 if m.tick(now) { cx.request_redraw_all(); }
@@ -4982,7 +5059,6 @@ impl App for Shell {
             }
             return self.after(cx);
         }
-        if self.picker_timer(cx, name) { return self.after(cx); }
         if self.tag_new_timer(cx, name) { return self.after(cx); }
         if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
             if popup.timer(cx, name) { return self.after(cx); }
@@ -5240,6 +5316,9 @@ impl App for Shell {
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
             let area = Rect::new(0.0, 0.0, w, h);
             m.draw(p, &pal, area, Self::menu_look(), cx.high_contrast());
+            if let winmenu::WinMenu::Tree(cascade, _) = m {
+                self.folder_picker_input.after_draw(cx, cascade, p, &pal, area);
+            }
             self.menu_filter_input.draw_menu(p, &pal, area);
         }
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
@@ -5308,6 +5387,8 @@ fn menu_key_as_shift_f10(event: Event) -> Event {
 }
 
 /// A held Enter, Space or access key cannot choose a second action in an open menu.
+const FOLDER_PICKER_TIMER: &str = "mdmail.field.folder-picker";
+
 fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
     repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_))
 }
@@ -5539,19 +5620,20 @@ mod tests {
         let mut sh = Shell::new(true);
         sh.session = Session::Demo { account: 0 };
         sh.reading = true;
-        sh.rx.picker = Some(crate::ui::actions::Picker::new(&[], "", vec!["open".into()]));
+        let picker = |owner| winmenu::WinMenu::picker(
+            Item::new(Pick::Do(reading::Cmd::Move), "Move to"), reading::folder_picker([], None), Rect::default(), owner, false,
+        );
+        sh.menu = Some(picker(winmenu::PickerOwner::Reader));
         assert!(sh.modal_open());
         assert!(!sh.non_reader_modal());
         assert!(sh.reader_can_go_back());
         sh.dismiss_reader_overlays();
-        assert!(sh.rx.picker.is_none());
+        assert!(sh.menu.is_none());
 
-        let mut picker = crate::ui::actions::Picker::new(&[], "", vec!["highlighted".into()]);
-        picker.expand = true;
-        sh.rx.picker = Some(picker);
+        sh.menu = Some(picker(winmenu::PickerOwner::Other));
         assert!(sh.non_reader_modal());
         sh.dismiss_reader_overlays();
-        assert!(sh.rx.picker.is_some());
+        assert!(sh.menu.is_some());
     }
 
     #[test]

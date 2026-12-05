@@ -220,7 +220,7 @@ pub fn folder_choices(list: &[Value]) -> Vec<(String, String, usize)> {
     let name = |m: &Value| m["name"].as_str().unwrap_or("").to_lowercase();
     let ids: std::collections::HashSet<&str> = list.iter().filter_map(|m| m["id"].as_str()).collect();
     let mut out = vec![];
-    fn walk(list: &[Value], parent: Option<&str>, ids: &std::collections::HashSet<&str>, depth: usize,
+    fn walk(list: &[Value], parent: Option<&str>, ids: &std::collections::HashSet<&str>, tree_depth: usize, depth: usize,
             rank: &dyn Fn(&Value) -> usize, name: &dyn Fn(&Value) -> String, out: &mut Vec<(String, String, usize)>) {
         let mut kids: Vec<&Value> = list.iter().filter(|m| match (m["parentId"].as_str(), parent) {
             (None, None) => true,
@@ -232,13 +232,14 @@ pub fn folder_choices(list: &[Value]) -> Vec<(String, String, usize)> {
         kids.sort_by_key(|m| (if depth == 0 { rank(m) } else { 0 }, name(m)));
         for m in kids {
             let Some(id) = m["id"].as_str() else { continue };
-            if depth < 16 {
-                if m["myRights"]["mayAddItems"] != false { out.push((id.to_string(), m["name"].as_str().unwrap_or("").to_string(), depth)); }
-                walk(list, Some(id), ids, depth + 1, rank, name, out);
+            if tree_depth < 16 {
+                let offered = m["myRights"]["mayAddItems"] != false;
+                if offered { out.push((id.to_string(), m["name"].as_str().unwrap_or("").to_string(), depth)); }
+                walk(list, Some(id), ids, tree_depth + 1, depth + usize::from(offered), rank, name, out);
             }
         }
     }
-    walk(list, None, &ids, 0, &rank, &name, &mut out);
+    walk(list, None, &ids, 0, 0, &rank, &name, &mut out);
     out
 }
 
@@ -497,10 +498,11 @@ mod tests {
             json!({"id": "z", "name": "Zeta"}),
             json!({"id": "i", "name": "Inbox", "role": "inbox"}),
             json!({"id": "ro", "name": "Shared", "myRights": {"mayAddItems": false}}),
+            json!({"id": "rw", "name": "Writable child", "parentId": "ro"}),
             json!({"id": "o", "name": "Orphan", "parentId": "not-listed"}),
         ];
         let got: Vec<(String, usize)> = folder_choices(&l).into_iter().map(|(id, _, d)| (id, d)).collect();
-        assert_eq!(got, vec![("i".to_string(), 0), ("t".to_string(), 0), ("o".to_string(), 0), ("z".to_string(), 0), ("c".to_string(), 1)]);
+        assert_eq!(got, vec![("i".to_string(), 0), ("t".to_string(), 0), ("o".to_string(), 0), ("rw".to_string(), 0), ("z".to_string(), 0), ("c".to_string(), 1)]);
     }
     #[test]
     fn folder_cache_loads_once_fails_visibly_and_forgets_on_change() {

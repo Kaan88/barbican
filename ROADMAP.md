@@ -2,7 +2,7 @@
 
 **Goal: a functional Bulwark webmail 1.21.2 clone for the features one owner uses with their own Stalwart accounts, in a UI of its own.** Since 2026-11-25: Slint is being replaced by the owner's toolkit markdown-shared-rs, Barbican no longer copies Bulwark's look, and the features in docs/FEATURE-CUT.md are cut (the plugin platform among them). The AI assistant follows the owner's Thunderbird extension, not Bulwark. Since 2026-12-04 (v35) the team and organisation features are archived (docs/ARCHIVE.md) and the app serves one person.
 
-Updated 2026-12-04 (v35 single-user reframe: GAPS.md lists only the open work; team features and the
+Updated 2026-12-05 (T-003 folder picker and owner follow-ups); 2026-12-04 (v35 single-user reframe: GAPS.md lists only the open work; team features and the
 deferred items are archived in docs/ARCHIVE.md); 2026-12-04 (v33 re-check of the open parity rows);
 2026-12-02 (full catalogue audit); 2026-11-25 (feature cut, UI toolkit move, AI assistant spec; the
 order below replaces everything after it); 2026-11-23 (0.1.0 released, schedule added), after the C#
@@ -30,6 +30,7 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 
 **Merged since the v29 catalogue audit**
 
+- Message Move and Copy to account use the filterable toolkit folder picker [T-003]. Address overflow passed its end-to-end probes [T-005], and the app adopted the hosted composer menu and Calendar dropdown focus handling [T-007].
 - Explorer file drops route to the composer, Files and Calendar [G-102]. Settings includes the nested tags switch [S-nestedTags].
 - Mail groups rows by conversation in folders, search, shared accounts and unified views. The reader has TNEF, source, forward as EML, Save to Files, quick rules, phishing with Undo and search highlights. Folder controls, tree read, import/export, cross-account copy, hover actions and pins are wired.
 - Calendar has invitation updates and cancellation, capped all-day rows, local iCalendar import, webcal refresh and reminders across sign-ins. Files has native and WebView2 previews, thumbnails, selection, conflict handling and ZIP download. Live updates outside mail and persisted notices are in place (shared mailboxes and shared calendars are archived since, see docs/ARCHIVE.md).
@@ -38,11 +39,13 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 **Before the polish pass**
 
 1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058]
-2. **Visual signature editor (S).** Signatures are edited as HTML source today; the visual editor comes with the rich composer. [G-024]
-3. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257); the panel's chat, cards and approvals are built. [AI-M13]
-4. **Menu and focus adoption (M).** Preserve the Move filter in a cascade and verify the address overflow actions end to end. Address overflow uses `RowControls::more_items_full`. Calendar dropdowns share an app focus helper. [T-003, T-005, T-007]
-5. **Windows IME hand check (S).** Composition, candidate placement and the caret with a real IME. [G-091]
+2. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257). The panel's chat, cards and approvals are built. [AI-M13]
 
+**Future todos (owner decisions, 2026-12-05)**
+
+- **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as sanitised HTML source.
+- **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret geometry with a real Windows IME.
+- **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
 The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, templates, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
 

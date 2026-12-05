@@ -1298,6 +1298,10 @@ impl Page {
         Some(self.rows.iter().take(i).filter(|r| form_row(0, r).is_some()).count())
     }
 
+    pub(super) fn row_rect_for_key(&self, key: &str) -> Option<Rect> {
+        self.row_rect_of(self.rows.iter().position(|row| row.key == key)?)
+    }
+
     fn row_rect_of(&self, i: usize) -> Option<Rect> { self.form_index(i).map(|f| self.form.rect_of_row(f)) }
 
     /// The rectangle of the text row (one with a caret) the keyboard is on.
