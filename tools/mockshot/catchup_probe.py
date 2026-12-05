@@ -116,6 +116,9 @@ def run(exe, out, theme):
         limited = state("cal state")
         assert limited["recurrence_limited"] and 0 < limited["occurrences"] < 4096, limited
         shot("calendar-limited-multiday-month")
+        send("cal demo large-import")
+        shot("calendar-import-preview-notice")
+        send("cal dialog cancel")
 
         send("contacts open")
         send("contacts select 8")
