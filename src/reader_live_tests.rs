@@ -351,7 +351,10 @@ fn live_conversation_rows() {
 
     let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
-    let tag = format!("v32thread{}", chrono::Utc::now().timestamp_millis());
+    let started = chrono::Utc::now();
+    let tag = format!("v32thread{}", started.timestamp_millis());
+    // Bound the mailbox windows to this run so older fixtures cannot fill the first page.
+    let after = started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     struct ExactCleanup<'a> { client: &'a Client, ids: Vec<String> }
     impl Drop for ExactCleanup<'_> {
         fn drop(&mut self) {
@@ -373,7 +376,8 @@ fn live_conversation_rows() {
         let mut m = json!({
             "mailboxIds": {folder: true}, "keywords": keywords,
             "from": [{"email": sender}], "to": [{"email": receiver}], "messageId": [format!("{tag}.{i}@barbican.test")],
-            "subject": subject, "receivedAt": format!("2026-12-03T10:00:{i:02}Z"),
+            "subject": subject, "receivedAt": (started + chrono::Duration::seconds(i.into()))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "bodyStructure": {"partId": "t", "type": "text/plain"}, "bodyValues": {"t": {"value": "Local conversation fixture."}}
         });
         if reply {
@@ -395,7 +399,7 @@ fn live_conversation_rows() {
     let read = |ids: &[String]| alice.get_all("Email/get", &alice.account, &ids.iter().cloned().map(Value::from).collect::<Vec<_>>(),
         Some(&json!(["id", "mailboxIds", "keywords", "threadId"]))).unwrap();
     let tid = read(std::slice::from_ref(&root))[0]["threadId"].clone();
-    let filter = json!({"inMailbox": inbox});
+    let filter = json!({"inMailbox": inbox, "after": after});
     let page = alice.list_page(filter.clone(), 0, None, 50, true).unwrap();
     let row = |emails: &[Value]| -> Value {
         let found: Vec<_> = emails.iter().filter(|m| m["threadId"] == tid).collect();
@@ -407,7 +411,7 @@ fn live_conversation_rows() {
     assert_eq!(find(&row(&page.emails)), [root.clone(), second.clone()].into_iter().collect());
     assert!(thread_rows::unread(&row(&page.emails)));
     assert_eq!(page.threads[tid.as_str().unwrap()], 3);
-    let sent_page = alice.list_page(json!({"inMailbox": sent}), 0, None, 50, true).unwrap();
+    let sent_page = alice.list_page(json!({"inMailbox": sent, "after": after}), 0, None, 50, true).unwrap();
     assert_eq!(find(&row(&sent_page.emails)), [sent_id.clone()].into_iter().collect());
     assert_eq!(alice.list_page(filter.clone(), 0, None, 50, false).unwrap().emails.iter().filter(|m| m["threadId"] == tid).count(), 2);
     eprintln!("PASS Inbox collapses two replies, Sent has its own row, and per-message mode shows two Inbox rows");
@@ -508,7 +512,7 @@ fn live_conversation_rows() {
     eprintln!("PASS a sibling moved by another client before sync stayed in Archive through Delete and Undo");
 
     assert_eq!(alice.set_keyword(std::slice::from_ref(&reply), "$flagged", true).unwrap().0, 1);
-    install(json!({"hasKeyword": "$flagged"}));
+    install(json!({"hasKeyword": "$flagged", "after": after}));
     let ids = mail::action_ids(std::slice::from_ref(&reply));
     assert_eq!(ids.iter().cloned().collect::<std::collections::BTreeSet<_>>(), [reply.clone(), second.clone()].into_iter().collect());
     let mut planned = actions::run_resolved_rows(&ids, "delete", "", "", &ids, true);
