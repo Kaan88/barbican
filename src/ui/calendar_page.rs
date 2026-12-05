@@ -931,9 +931,9 @@ impl Page {
 
     pub fn writable(&self, cal: &str) -> bool { self.cals.iter().any(|c| c.id == cal && c.writable) }
 
-    pub(super) fn update_editor_grant(&mut self, session: &serde_json::Value) -> bool {
+    pub(super) fn update_editor_grant(&mut self, supports: impl FnOnce(&str) -> bool) -> bool {
         let Some((account, _)) = self.editor.as_ref().and_then(Editor::event_id).and_then(|id| id.split_once('~')) else { return false };
-        self.set_editor_grant_revoked(!crate::jmap::account_supports(session, crate::calendar::CAL, account))
+        self.set_editor_grant_revoked(!supports(account))
     }
 
     pub(super) fn set_editor_grant_revoked(&mut self, revoked: bool) -> bool {
@@ -1876,7 +1876,7 @@ impl Page {
                 let notice = Rect::new(body.x, body.y, body.w, notice_h);
                 p.fill(notice, mix(pal.warn, pal.page, 0.9));
                 p.text(Face::Ui, m.text_small, notice.x + 16.0, notice.cy(),
-                    "Some repeat occurrences were omitted. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
+                    "Some events are not shown. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
                 body.y += notice.h;
                 body.h = (body.h - notice.h).max(0.0);
             }
@@ -3545,6 +3545,17 @@ mod tests {
     }
 
     #[test]
+    fn a_personal_calendar_editor_does_not_read_the_session_grants() {
+        let start = "2026-12-01T10:00:00";
+        let now = crate::recurrence::parse_local(start).unwrap();
+        let mut page = Page::new(now.date(), now);
+        let event = serde_json::json!({"id":"own", "start":start});
+        page.editor = Some(Editor::edit(event, "own".into(), None, &[], Vec::new()));
+        assert!(!page.update_editor_grant(|_| panic!("personal event must not consult grants")));
+        assert!(!page.editor.as_ref().unwrap().grant_revoked());
+    }
+
+    #[test]
     fn revoking_a_shared_calendar_grant_keeps_unsaved_editor_text_and_blocks_save() {
         let start = "2026-12-01T10:00:00";
         let event = serde_json::json!({"id":"peer~event", "start":start, "title":"Original",
@@ -3557,7 +3568,7 @@ mod tests {
         page.editor = Some(editor);
         assert!(matches!(page.press_save(), Act::Redraw));
         assert!(page.has_scope_question());
-        assert!(page.update_editor_grant(&serde_json::json!({"accounts":{}})));
+        assert!(page.update_editor_grant(|_| false));
         assert!(!page.has_scope_question());
         assert!(matches!(page.press_save(), Act::Redraw));
         assert!(matches!(page.answer(2), Act::Redraw));
@@ -3565,9 +3576,7 @@ mod tests {
         assert!(editor.grant_revoked());
         assert_eq!(editor.form().title, "Unsaved title");
         assert_eq!(editor.notes.text(), "Unsaved notes");
-        assert!(page.update_editor_grant(&serde_json::json!({"accounts":{
-            "peer":{"accountCapabilities":{(crate::calendar::CAL):{}}}
-        }})));
+        assert!(page.update_editor_grant(|account| account == "peer"));
         assert!(!page.editor.as_ref().unwrap().grant_revoked());
         assert!(matches!(page.press_save(), Act::Redraw));
         assert!(page.has_scope_question());

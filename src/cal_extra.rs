@@ -1296,6 +1296,21 @@ mod tests {
     }
 
     #[test]
+    fn feed_refresh_compares_by_hour_and_by_minute_in_singular_rules() {
+        let feed = json!({"start":"2026-12-01T10:00:00", "recurrenceRule":{
+            "frequency":"daily", "byHour":[10,11], "byMinute":[5,30]
+        }});
+        let mut current = sanitize_feed(&feed, "shared");
+        current["recurrenceRule"]["byHour"] = json!([11,10]);
+        assert!(feed_patch(&feed, &current, "shared").is_empty());
+        current["recurrenceRule"]["byHour"] = json!([11,12]);
+        assert!(feed_patch(&feed, &current, "shared").contains_key("recurrenceRule"));
+        current["recurrenceRule"]["byHour"] = json!([10,11]);
+        current["recurrenceRule"]["byMinute"] = json!([5,45]);
+        assert!(feed_patch(&feed, &current, "shared").contains_key("recurrenceRule"));
+    }
+
+    #[test]
     fn calendar_complexity_is_checked_after_flattening_and_missing_replies_are_errors() {
         let event = json!({"@type": "Event", "start": "2026-12-01T10:00:00"});
         assert_eq!(validate_calendar(std::iter::repeat_n(&event, 20_000)).unwrap().len(), 20_000);

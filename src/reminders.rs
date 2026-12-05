@@ -371,8 +371,8 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
                 let margin = longest + 2 * 86_400_000;
                 (wall(from_ms - margin), wall(to_ms + margin))
             } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
-            let (occurrences, limited) = recurrence::occurrences_with_limit(e, zf, zt);
-            for o in occurrences.into_iter().filter(|_| !limited) {
+            let (occurrences, _) = recurrence::occurrences_for_reminders(e, zf, zt);
+            for o in occurrences {
                 if o.patch.as_ref().is_some_and(|p| p["status"] == "cancelled") { continue; }
                 let (s, en) = (instant(e, o.start), instant(e, o.end));
                 for (aid, a) in &alerts {
@@ -389,9 +389,9 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             let Some(fire) = trigger_time(&a["trigger"], None, None) else { continue };
             if fire < from_ms || fire >= to_ms { continue; }
             let (zf, zt) = if series { (wall(fire - 2 * 86_400_000), wall(fire + 400 * 86_400_000)) } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
-            let (occ, limited) = recurrence::occurrences_with_limit(e, zf, zt);
-            if limited { continue; }
+            let (occ, limited) = recurrence::occurrences_for_reminders(e, zf, zt);
             let next = occ.iter().find(|o| instant(e, o.end) > fire);
+            if limited && next.is_none_or(|o| instant(e, o.start) > fire) { continue; }
             if next.is_some_and(|o| o.patch.as_ref().is_some_and(|p| p["status"] == "cancelled")) { continue; }
             push(next, aid, fire);
         }
@@ -968,7 +968,12 @@ mod tests {
         }
         overrides.insert(start.into(), json!({"excluded":true}));
         e["recurrenceOverrides"] = Value::Object(overrides);
-        assert!(due(e).is_empty());
+        assert!(due(e.clone()).is_empty());
+        let later = "2026-12-15T09:00:00";
+        e["alerts"]["absolute"] = abs("2026-12-15T09:00:00Z");
+        let known = due_between(&[e], &[], ms(later) - 1, ms(later) + 1, true);
+        assert_eq!(known.len(), 2);
+        assert!(known.iter().all(|alert| alert.event.ends_with(later)));
     }
 
     #[test]

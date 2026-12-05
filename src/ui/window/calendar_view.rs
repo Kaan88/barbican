@@ -20,7 +20,9 @@ pub(super) struct CalUi {
     pub page: Option<Page>,
     /// Calendars and events as `calendar::fetch_all` (or the demo) hold them.
     pub(super) cals: Vec<Value>,
-    events: Vec<Value>,
+    events: Arc<Vec<Value>>,
+    expansion: Option<Arc<()>>,
+    next_expansion: Option<CalExpansion>,
     /// The subscription calendars' ids.
     subs: Vec<String>,
     /// Calendars outside `cals` (the birthday calendar) the user hid.
@@ -45,6 +47,14 @@ pub(super) struct CalUi {
     sub_recs: Vec<Value>,
     /// A refresh of the feeds runs (G-006).
     feeds_busy: bool,
+}
+
+struct CalExpansion {
+    events: Arc<Vec<Value>>,
+    people: Arc<Vec<Value>>,
+    prefs: calendar::CalPrefs,
+    from: NaiveDate,
+    to: NaiveDate,
 }
 
 impl CalUi {
@@ -270,12 +280,13 @@ impl Shell {
     pub(super) fn update_revoked_editor(&mut self) -> bool {
         let Session::Live { client, .. } = &self.session else { return false };
         if client.is_rejected() { return false; } // The rejected-session path suspends the editor.
-        self.cal.page.as_mut().filter(|page| page.editor.is_some())
-            .is_some_and(|page| page.update_editor_grant(&client.session_snapshot()))
+        self.cal.page.as_mut().is_some_and(|page| {
+            page.update_editor_grant(|account| client.cached_account_supports(calendar::CAL, account))
+        })
     }
 
     fn select_global_event(&mut self) {
-        if self.view != RailItem::Calendar || !self.cal.loaded { return; }
+        if self.view != RailItem::Calendar || !self.cal.loaded || self.cal.expansion.is_some() { return; }
         let Some(id) = self.cal.search_event.take() else { return };
         if !self.select_calendar_occurrence(&id, false) {
             if let Err(error) = self.cal_open_editor(calendar::base_id(&id)) { self.status = error; }
@@ -346,7 +357,7 @@ impl Shell {
                                     l.events.retain(|e| e["_acc"].as_str().is_none_or(|account| account == primary ||
                                         jmap::account_supports(&session, calendar::CAL, account)));
                                     sh.cal.cals = l.cals;
-                                    sh.cal.events = l.events;
+                                    sh.cal.events = Arc::new(l.events);
                                     sh.cal.subs = subs;
                                     sh.cal.sub_recs = recs;
                                     sh.cal.loaded = true;
@@ -377,7 +388,7 @@ impl Shell {
 
     pub(super) fn apply_calendar_push(&mut self, cx: &mut Cx<'_, Msg>, c: &jmap::Client, ds: &[crate::livesync::Applied]) {
         let colors = settings::snapshot().get(calendar::SHARED_COLORS).cloned().unwrap_or(Value::Null);
-        calendar::apply_deltas(&mut self.cal.cals, &mut self.cal.events, &calendar::calendar_accounts(c),
+        calendar::apply_deltas(&mut self.cal.cals, Arc::make_mut(&mut self.cal.events), &calendar::calendar_accounts(c),
             &c.account_for(calendar::CAL), c.login_key(), &colors, ds);
         self.cal_sync();
         if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
@@ -389,7 +400,7 @@ impl Shell {
             Some(d) => {
                 self.cal.subs = d.cals.iter().filter(|c| c["_sub"] == true).filter_map(|c| c["id"].as_str().map(String::from)).collect();
                 self.cal.cals = d.cals;
-                self.cal.events = d.events;
+                self.cal.events = Arc::new(d.events);
                 self.cal.loaded = true;
             }
             None => self.cal.no_calendar = true,
@@ -453,10 +464,49 @@ impl Shell {
             .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
         // The events' own colours for the menu and calendar views.
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
-        if !has_events { page.recurrence_limited = false; page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
+        if !has_events {
+            self.cal.expansion = None;
+            self.cal.next_expansion = None;
+            page.recurrence_limited = false;
+            page.occs.clear();
+            page.agenda.clear();
+            page.tasks.clear();
+            return;
+        }
         let (from, to) = page.range();
+        // Contacts are held on the UI thread. Capture their shared snapshot for the worker.
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
-        (page.occs, page.recurrence_limited) = calendar::expand_with_limit(&self.cal.events, &people[..], &cpf, from, to);
+        if self.demo {
+            let result = calendar::expand_with_limit(&self.cal.events, &people, &cpf, from, to);
+            self.cal_expanded(from, to, result);
+            return;
+        }
+        page.loading = true;
+        let job = CalExpansion { events: self.cal.events.clone(), prefs: cpf, from, to, people };
+        if self.cal.expansion.is_some() { self.cal.next_expansion = Some(job); }
+        else { self.run_cal_expansion(job); }
+    }
+
+    fn run_cal_expansion(&mut self, job: CalExpansion) {
+        let expansion = Arc::new(());
+        self.cal.expansion = Some(expansion.clone());
+        std::thread::spawn(move || {
+            let result = calendar::expand_with_limit(&job.events, &job.people, &job.prefs, job.from, job.to);
+            post::hop(move |sh, cx| {
+                if !sh.cal.expansion.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &expansion)) { return; }
+                sh.cal.expansion = None;
+                if let Some(next) = sh.cal.next_expansion.take() { sh.run_cal_expansion(next); return; }
+                sh.cal_expanded(job.from, job.to, result);
+                sh.select_global_event();
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    fn cal_expanded(&mut self, from: NaiveDate, to: NaiveDate, result: (Vec<calendar::Occ>, bool)) {
+        let Some(page) = self.cal.page.as_mut() else { return };
+        page.loading = false;
+        (page.occs, page.recurrence_limited) = result;
         let vis = page.visible_occs();
         page.agenda = cal_extra::agenda_rows(&vis, from, to, &self.cal.cals, &self.cal.subs, &page.fmt, page.today);
         if page.tasks_enabled {
@@ -836,7 +886,7 @@ impl Shell {
                 if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged); }
                 self.status = format!("Could not save task notes: {error}");
             }
-        } else if let Some(event) = self.cal.events.iter_mut().find(|event| event["id"] == id) {
+        } else if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
             event["description"] = json!(text);
         }
     }
@@ -1037,7 +1087,7 @@ impl Shell {
                     let mut ev = cal_extra::import_event(&events[i], &target, keep);
                     self.cal.demo_seq += 1;
                     ev["id"] = json!(format!("demo-imp-{}", self.cal.demo_seq));
-                    self.cal.events.push(ev);
+                    Arc::make_mut(&mut self.cal.events).push(ev);
                 }
                 self.cal_dialog_done(cx, Ok(cal_extra::import_summary(&cal_extra::Imported { created: n, ..Default::default() })));
             }
@@ -1174,7 +1224,7 @@ impl Shell {
             (None, _) => {
                 self.cal.cals.retain(|c| c["id"] != cal.as_str());
                 self.cal.subs.retain(|s| *s != cal);
-                self.cal.events.retain(|e| e["calendarIds"].get(&cal).is_none());
+                Arc::make_mut(&mut self.cal.events).retain(|e| e["calendarIds"].get(&cal).is_none());
                 self.status = "Demo: unsubscribed.".into();
                 self.cal_sync();
             }
@@ -1244,7 +1294,7 @@ impl Shell {
                         self.cal.demo_seq += 1;
                         ev["id"] = json!(format!("demo-new-{}", self.cal.demo_seq));
                         ev["calendarIds"] = json!({ out.form.calendar.clone(): true });
-                        self.cal.events.push(ev);
+                        Arc::make_mut(&mut self.cal.events).push(ev);
                     }
                     Some(e) => {
                         let (data, _) = cal_editor::build_data(&out.form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
@@ -1275,9 +1325,9 @@ impl Shell {
                             if let Some(reason) = cal_editor::split_date_refusal(&master, r) { return Err(reason.into()); }
                             self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r))])
                         },
-                        _ => { self.cal.events.remove(at); }
+                        _ => { Arc::make_mut(&mut self.cal.events).remove(at); }
                     },
-                    None => { self.cal.events.remove(at); }
+                    None => { Arc::make_mut(&mut self.cal.events).remove(at); }
                 }
                 Ok(0)
             }
@@ -1300,12 +1350,12 @@ impl Shell {
             Op::Visible(..) => Ok(0),
             Op::TaskDone(id, done) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
-                self.cal.events[at]["progress"] = json!(if done { "completed" } else { "needs-action" });
+                Arc::make_mut(&mut self.cal.events)[at]["progress"] = json!(if done { "completed" } else { "needs-action" });
                 Ok(0)
             }
             Op::TaskPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
-                apply_patch(&mut self.cal.events[at], &patch);
+                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }
             Op::NewTask(title, due) => {
@@ -1314,12 +1364,12 @@ impl Shell {
                 self.cal.demo_seq += 1;
                 t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
                 t["calendarIds"] = json!({ list: true });
-                self.cal.events.push(t);
+                Arc::make_mut(&mut self.cal.events).push(t);
                 Ok(0)
             }
             Op::EventPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
-                apply_patch(&mut self.cal.events[at], &patch);
+                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }
         }
@@ -1329,13 +1379,13 @@ impl Shell {
         for s in steps {
             match s {
                 Step::Update(id, patch) => {
-                    if let Some(e) = self.cal.events.iter_mut().find(|e| e["id"] == id.as_str()) { apply_patch(e, &patch); }
+                    if let Some(e) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == id.as_str()) { apply_patch(e, &patch); }
                 }
                 Step::Create(mut ev) => {
                     self.cal.demo_seq += 1;
                     ev["id"] = json!(format!("demo-new-{}", self.cal.demo_seq));
                     if let Some(o) = ev.as_object_mut() { o.retain(|_, v| !v.is_null()); }
-                    self.cal.events.push(ev);
+                    Arc::make_mut(&mut self.cal.events).push(ev);
                 }
             }
         }
@@ -1628,21 +1678,24 @@ impl Shell {
             "demo" if arg == "allday" => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
                 let today = self.cal_today().0;
-                self.cal.events.retain(|e| !e["id"].as_str().is_some_and(|i| i.starts_with("ad")));
-                self.cal.events.extend(demo_cal::allday_cluster(today));
+                Arc::make_mut(&mut self.cal.events).retain(|e| !e["id"].as_str().is_some_and(|i| i.starts_with("ad")));
+                Arc::make_mut(&mut self.cal.events).extend(demo_cal::allday_cluster(today));
                 Act::Range
             }
-            "demo" if arg == "dense" => {
+            "demo" if matches!(arg, "dense" | "dense-feed") => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
                 let today = self.cal_today().0;
-                self.cal.events.retain(|e| e["id"] != "demo-dense");
-                self.cal.events.push(json!({"id":"demo-dense", "title":"Dense repeating event", "start":format!("{today}T00:00:00"),
-                    "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}, "calendarIds":{"c-personal":true}}));
+                let events = Arc::make_mut(&mut self.cal.events);
+                events.retain(|e| !e["id"].as_str().is_some_and(|id| id.starts_with("demo-dense")));
+                let n = if arg == "dense-feed" { 256 } else { 1 };
+                events.extend((0..n).map(|i| json!({"id":format!("demo-dense-{i}"), "title":"Dense repeating event",
+                    "start":format!("{today}T00:00:00"), "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"},
+                    "calendarIds":{"c-personal":true}})));
                 Act::Range
             }
             "demo" if matches!(arg, "split-review" | "split-reviews") => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
-                let Some(series) = self.cal.events.iter_mut().find(|event| event["id"] == "s-standup") else {
+                let Some(series) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == "s-standup") else {
                     return "error no demo series".into();
                 };
                 series["recurrenceOverrides"] = json!({"2026-11-25T09:00:00":{}});
@@ -1653,8 +1706,8 @@ impl Shell {
                 if arg == "split-reviews" {
                     let other = json!({"id":"split-other","title":"Project sync","start":"2026-12-01T09:00:00",
                         "duration":"PT1H","recurrenceRule":{"frequency":"weekly"},"calendarIds":series["calendarIds"]});
-                    self.cal.events.retain(|event| event["id"] != "split-other");
-                    self.cal.events.push(other);
+                    Arc::make_mut(&mut self.cal.events).retain(|event| event["id"] != "split-other");
+                    Arc::make_mut(&mut self.cal.events).push(other);
                     review.push(cal_editor::SplitNotice {
                         id: "split-other".into(), uid: "other-review".into(), title: "Project sync".into(),
                         cutoff: "2026-12-08".into(), can_finish: false,
@@ -1674,7 +1727,7 @@ impl Shell {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
                 let today = self.cal_today().0;
                 let excluded = format!("{}T09:00:00", today + chrono::Duration::weeks(2));
-                self.cal.events.push(json!({"id":"demo-split", "title":"Weekly check-in", "start":format!("{today}T09:00:00"),
+                Arc::make_mut(&mut self.cal.events).push(json!({"id":"demo-split", "title":"Weekly check-in", "start":format!("{today}T09:00:00"),
                     "duration":"PT1H", "recurrenceRule":{"frequency":"weekly"}, "calendarIds":{"c-personal":true},
                     "recurrenceOverrides":{(excluded):{"excluded":true}}}));
                 Act::Range

@@ -500,10 +500,17 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
 }
 
 pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> (Vec<Occ>, bool) {
+    const VIEW_OCCURRENCES: usize = 12_000;
+    const VIEW_TIME: std::time::Duration = std::time::Duration::from_millis(400);
+    expand_in_budget(events, people, cp, from, to, VIEW_OCCURRENCES, std::time::Instant::now() + VIEW_TIME)
+}
+
+fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate, cap: usize, deadline: std::time::Instant) -> (Vec<Occ>, bool) {
     let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
     let mut occ = vec![];
     let mut limited = false;
-    for e in events {
+    'series: for e in events {
+        if std::time::Instant::now() >= deadline || occ.len() == cap { limited = true; break; }
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
             let Some(due) = e["due"].as_str().and_then(parse_local) else { continue };
@@ -526,9 +533,10 @@ pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from
         let title = e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(no title)").to_string();
         let location = location_of(e);
         let calendar = first_calendar(e);
-        let (occurrences, bounded) = recurrence::occurrences_with_limit(e, zf, zt);
+        let (occurrences, bounded) = recurrence::occurrences_for_view(e, zf, zt, cap - occ.len(), deadline);
         limited |= bounded;
         for o in occurrences {
+            if occ.len() == cap { limited = true; break 'series; }
             let (s, en) = if all_day { (o.start, o.end) } else { (recurrence::zone_to_local(o.start, zone), recurrence::zone_to_local(o.end, zone)) };
             if !(s < t && en > f) && !(s == en && s >= f && s < t) { continue; }
             let p = o.patch.as_ref();
@@ -544,10 +552,35 @@ pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from
         }
     }
     if cp.birthdays {
-        occ.extend(crate::cal_extra::birthdays_in(people, from, to));
+        let birthdays = crate::cal_extra::birthdays_in(people, from, to);
+        limited |= birthdays.len() > cap - occ.len();
+        occ.extend(birthdays.into_iter().take(cap - occ.len()));
     }
     occ.sort_by_key(|o| (o.start, !o.all_day));
     (occ, limited)
+}
+
+#[test]
+fn a_frequent_feed_shares_one_budget_across_series_and_ordinary_feeds_fit() {
+    let day = NaiveDate::from_ymd_opt(2040, 5, 4).unwrap();
+    let next = day.succ_opt().unwrap();
+    let feed: Vec<_> = (0..512).map(|id| serde_json::json!({
+        "@type":"Event", "id":id.to_string(), "start":"2040-05-04T00:00:00",
+        "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}
+    })).collect();
+    assert_eq!(crate::cal_extra::validate_calendar(&feed).unwrap().len(), 512);
+    let prefs = cal_prefs();
+    let (dense, limited) = expand_in_budget(&feed, &[], &prefs, day, next, 5000,
+        std::time::Instant::now() + std::time::Duration::from_secs(30));
+    assert!(limited && !dense.is_empty() && dense.len() <= 5000);
+    let mut normal = feed;
+    for event in &mut normal { event["recurrenceRule"]["frequency"] = serde_json::json!("weekly"); }
+    let (regular, limited) = expand_in_budget(&normal, &[], &prefs, day, next, 5000,
+        std::time::Instant::now() + std::time::Duration::from_secs(30));
+    assert!(!limited);
+    assert_eq!(regular.len(), 512);
+    let (none, limited) = expand_in_budget(&normal, &[], &prefs, day, next, 5000, std::time::Instant::now());
+    assert!(none.is_empty() && limited);
 }
 
 /// The last day an occurrence shows on (its start day when it ends where it starts).

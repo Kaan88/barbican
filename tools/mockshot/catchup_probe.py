@@ -80,6 +80,12 @@ def run(exe, out, theme):
         send("cal fixture-editor-grant restore")
         assert not state("cal state")["editor_form"]["grant_revoked"]
         send("cal cancel")
+        send("cal today")
+        send("cal view agenda")
+        send("cal demo dense-feed")
+        limited = state("cal state")
+        assert limited["recurrence_limited"] and 0 < limited["occurrences"] <= 12000, limited
+        shot("calendar-limited-feed")
 
         send("contacts open")
         send("contacts select 8")

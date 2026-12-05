@@ -831,6 +831,11 @@ impl Client {
 
     pub fn session_snapshot(&self) -> Value { self.live.read().unwrap_or_else(|e| e.into_inner()).clone() }
 
+    pub fn cached_account_supports(&self, cap: &str, account: &str) -> bool {
+        let session = self.live.read().unwrap_or_else(|e| e.into_inner());
+        account_supports(&session, cap, account)
+    }
+
     /// Tests: the session resource as the server would have sent it.
     #[cfg(test)]
     pub fn set_live_session(&self, s: Value) { *self.live.write().unwrap_or_else(|e| e.into_inner()) = s; }
