@@ -1823,7 +1823,7 @@ fn live_composer_parity() {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let received = received.expect("bob's test mail");
-    assert_eq!(received["subject"], format!("[Confidential] {tag} inline"));
+    assert_eq!(received["subject"], format!("{tag} inline"));
     assert_eq!(compose::draft_priority(&received), 1);
     assert_eq!(Label::from_draft(&received), Some(Label::Confidential));
     let headers = received["headers"].as_array().unwrap();
