@@ -144,7 +144,7 @@ impl Shell {
                             sh.contacts_refresh();
                             sh.contacts_read_saved();
                             if std::mem::take(&mut sh.contacts.again) { sh.contacts_load(true); }
-                            sh.retry_pim_after_load(cx, view);
+                            sh.retry_pim_after_load(view);
                             cx.request_redraw_all();
                         });
                     });
@@ -756,7 +756,7 @@ mod tests {
     #[ignore]
     fn live_contact_round_trip() {
         use contacts_x::{Field, PhotoEdit};
-        let c = jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let c = crate::live_stalwart::connect("alice@barbican.test", "alice-pw-1234");
         let load = |c: &jmap::Client| { let f = contacts::fetch(c).expect("contacts offered").expect("loaded"); let n = f.cards.len(); contacts::install(f.books, f.cards); n };
         let before = load(&c);
         eprintln!("alice has {before} cards");

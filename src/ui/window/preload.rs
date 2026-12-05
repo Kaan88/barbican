@@ -41,7 +41,7 @@ impl Shell {
         let Session::Live { client, .. } = &self.session else { return };
         let Some((filter, unread_first, page, section)) = mail::first_page_snapshot() else { return };
         if filter["__sharedAccount"].is_string() { return; }
-        let key = listcache::key(&client.state_key(), &filter, unread_first, mail::list_collapsed());
+        let key = listcache::key(&client.account_scope(), &filter, unread_first, mail::list_collapsed());
         listcache::with(|c| c.put(key, page, section));
     }
 
@@ -93,7 +93,7 @@ impl Shell {
                 }
                 let c = client.clone();
                 let epoch = listcache::with(|l| l.epoch());
-                let key = listcache::key(&c.state_key(), &load.filter, load.unread_first, load.collapse);
+                let key = listcache::key(&c.account_scope(), &load.filter, load.unread_first, load.collapse);
                 let cached = cacheable.then(|| listcache::with(|l| l.get(&key))).flatten();
                 let shown = cached.is_some();
                 if let Some((page, section)) = cached {
@@ -150,7 +150,7 @@ impl Shell {
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
                     for (filter, unread_first, collapse) in jobs {
-                        let key = listcache::key(&c.state_key(), &filter, unread_first, collapse);
+                        let key = listcache::key(&c.account_scope(), &filter, unread_first, collapse);
                         let Some(epoch) = listcache::with(|l| l.want(&key).then(|| l.epoch())) else { continue };
                         if let Ok((p, s)) = mail::fetch_list(&c, filter, page_n, &[], unread_first, collapse) { listcache::with(|l| l.put_if(epoch, key.clone(), p, s)); }
                         listcache::with(|l| l.done(&key));

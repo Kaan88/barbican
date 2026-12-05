@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_retention() {
-        let c = crate::jmap::Client::connect("http://localhost:18090", "alice@barbican.test", "alice-pw-1234", "").expect("alice signs in");
+        let c = crate::live_stalwart::connect("alice@barbican.test", "alice-pw-1234");
         let roles = roles_now(&c).unwrap();
         let (trash, junk) = (roles["trash"].clone(), roles["junk"].clone());
         let inbox = c.call(json!([["Mailbox/query", {"accountId": c.account, "filter": {"role": "inbox"}}, "q"]])).unwrap()[0][1]["ids"][0].as_str().unwrap().to_string();

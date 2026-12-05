@@ -5,21 +5,12 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const URL: &str = "http://127.0.0.1:18091";
 const ALICE: &str = "alice@barbican.test";
 const BOB: &str = "bob@barbican.test";
 const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 
 fn connect(user: &str, password: &str) -> jmap::Client {
-    let mut c = jmap::Client::connect(URL, user, password, "").expect("fixture sign-in");
-    for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        if let Some(path) = c.session[key].as_str().and_then(|url| url.strip_prefix("http://localhost:18091/")) {
-            c.session[key] = json!(format!("{URL}/{path}"));
-        }
-        assert!(c.session[key].as_str().is_none_or(|url| url.starts_with(&format!("{URL}/"))));
-    }
-    c.set_live_session(c.session.clone());
-    c
+    crate::live_stalwart::connect_at(crate::live_stalwart::settings_port(), user, password)
 }
 
 fn call(c: &jmap::Client, method: &str, args: Value) -> Value {
@@ -99,9 +90,10 @@ fn flagged(c: &jmap::Client, ids: &[&str]) -> Vec<bool> {
 }
 
 #[test]
-#[ignore = "uses the disposable loopback Alice/Bob accounts on port 18091"]
+#[ignore = "uses the disposable loopback Alice/Bob accounts"]
 fn settings_live_vacation_recheck() {
-    assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
+    assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").ok().and_then(|value| value.parse().ok()),
+        Some(crate::live_stalwart::settings_port()));
     let _scope = crate::settings::CacheScope::new();
     let alice = connect(ALICE, &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("fixture password"));
     let bob = connect(BOB, &std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("fixture password"));
@@ -155,9 +147,10 @@ fn settings_live_vacation_recheck() {
 }
 
 #[test]
-#[ignore = "uses the disposable loopback Alice/Bob accounts on port 18091"]
+#[ignore = "uses the disposable loopback Alice/Bob accounts"]
 fn settings_live_review() {
-    assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
+    assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").ok().and_then(|value| value.parse().ok()),
+        Some(crate::live_stalwart::settings_port()));
     let _scope = crate::settings::CacheScope::new();
     let alice = connect(ALICE, &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("fixture password"));
     let bob = connect(BOB, &std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("fixture password"));
@@ -258,17 +251,18 @@ fn settings_live_review() {
     set_vacation(&alice, json!({"isEnabled":false}));
     eprintln!("PASS 9 choosing a template with vacation off and on changed nothing until Save, and Bob received the saved text");
 
-    let one = import(&alice, "fixture retroactive mark 1");
-    let two = import(&alice, "fixture retroactive mark 2");
+    let tag = format!("fixture-retroactive-{}", chrono::Utc::now().timestamp_millis());
+    let one = import(&alice, &format!("{tag} 1"));
+    let two = import(&alice, &format!("{tag} 2"));
     let other = import(&alice, "unmatched message for the Inbox test");
-    let r = rule("retro", "Retroactive", subject("fixture retroactive mark"), json!([{"type":"star"}]));
+    let r = rule("retro", "Retroactive", subject(&tag), json!([{"type":"star"}]));
     let before = email_state(&alice);
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     assert_eq!(email_state(&alice), before);
     assert_eq!(filters_x::plan_count(&steps), 2);
     assert!(matches!(filters_x::apply_plan(&alice, state, &steps), filters_x::Applied::Done(2)));
     assert_eq!(flagged(&alice, &[&one, &two, &other]), [true, true, false]);
-    let three = import(&alice, "fixture retroactive mark 3");
+    let three = import(&alice, &format!("{tag} 3"));
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     import(&alice, "change inbox during review");
     let after_change = email_state(&alice);
@@ -343,9 +337,9 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
         alice_cache.lock().unwrap().sec.forget_secrets();
         assert!(alice_cache.lock().unwrap().sec.shown.is_none());
         let authenticates = || {
-            if kind == "app" { return jmap::Client::connect(URL, ALICE, &secret, "").is_ok(); }
+            if kind == "app" { return jmap::Client::connect(&alice.base, ALICE, &secret, "").is_ok(); }
             let request = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-            request.get(format!("{URL}/jmap/session")).bearer_auth(&secret).send().unwrap().status().is_success()
+            request.get(format!("{}/jmap/session", alice.base)).bearer_auth(&secret).send().unwrap().status().is_success()
         };
         assert!(authenticates(), "the issued {kind} should authenticate");
         security::load(alice, &alice_cache).unwrap();

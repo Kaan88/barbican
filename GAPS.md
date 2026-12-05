@@ -4,7 +4,7 @@ mdmail serves one person using their own Stalwart accounts. Team and organisatio
 work the owner deferred, are archived in [docs/ARCHIVE.md](docs/ARCHIVE.md). This file lists only
 what is still open for one owner with a few own accounts.
 
-[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-04 it reads 232 done, 16
+[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-05 it reads 234 done, 14
 partial, 53 deferred and 60 wont-do.
 
 ## Open
@@ -18,19 +18,17 @@ partial, 53 deferred and 60 wont-do.
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
    existing hardware input guard [AI-M13].
-4. **Explorer drag and drop (M).** Toolkit `file_drop_points` (#251) is on main; dropping files from
-   Explorer is not wired or tested yet [G-102]. Needs the owner's hand check.
-5. **Menu and focus adoption (M).** Tag and Copy use rich cascades. Move still needs a filterable
+4. **Menu and focus adoption (M).** Tag and Copy use rich cascades. Move still needs a filterable
    cascade; the pinned toolkit exposes neither a filter row nor a custom submenu host. Address
    overflow now uses `RowControls::more_items_full`, pending end-to-end action verification. Calendar
    dropdowns share an app focus helper; palette routing and TextArea drawing already use current
    toolkit APIs, while the composer extends the body menu with spelling and writing actions
    [T-003, T-005, T-007].
-6. **Windows IME hand check (S).** The composer receives preedit events. Composition, candidate
+5. **Windows IME hand check (S).** The composer receives preedit events. Composition, candidate
    placement and the caret still need a real Windows IME run [G-091].
-7. **Polish font pass (S).** Side-by-side font sizes and weights against Bulwark, per view, redone
+6. **Polish font pass (S).** Side-by-side font sizes and weights against Bulwark, per view, redone
    through the hidden automation channel (`drive.ps1` is not allowed any more).
-8. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
+7. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
    download and install still need an end-to-end run [G-087, G-088], including the Hub quit signal.
    The parity file marks the two rows deferred; the work is still wanted.
 

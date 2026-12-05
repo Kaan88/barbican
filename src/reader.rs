@@ -633,7 +633,7 @@ fn load_full_message_uses_the_new_verdict_and_keeps_it_when_reopened() {
 pub fn full_body_loaded(c: &Client, id: &str, m: Value, prepared: crate::Prepared) {
     if !is_open(id) { return; }
     crate::CUR_MSG.with(|x| if let Some((cm, _)) = x.borrow_mut().as_mut() { Arc::make_mut(cm)["bodyValues"] = m["bodyValues"].clone(); });
-    crate::bodycache::with(|b| { b.set_bodies(&c.state_key(), id, &m); b.put_prepared(&c.state_key(), id, std::sync::Arc::new(prepared)); });
+    crate::bodycache::with(|b| { b.set_bodies(&c.account_scope(), id, &m); b.put_prepared(&c.account_scope(), id, std::sync::Arc::new(prepared)); });
     set_step(|s| { s.trunc = displayed_truncated(&m); s.trunc_step = Step::Idle; s.msg = m; });
 }
 

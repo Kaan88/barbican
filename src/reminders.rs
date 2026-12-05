@@ -356,6 +356,8 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
         let wall = |ms: i64| recurrence::local_to_zone(Local.from_utc_datetime(&utc(ms)).naive_local(), zone);
         let series = is_series(e);
         let shown = |a: &Value| a["action"].as_str().unwrap_or("display") == "display" && !a["acknowledged"].is_string();
+        let cancelled = |occurrence: &recurrence::Occurrence| occurrence.patch.as_ref()
+            .is_some_and(|patch| patch["excluded"] == true || patch["status"] == "cancelled");
         // `o` None: an absolute alert whose event has no occurrence left to name
         let mut push = |o: Option<&recurrence::Occurrence>, aid: &str, fire: i64| {
             let occ_title = o.and_then(|o| o.patch.as_ref()).and_then(|p| p["title"].as_str()).map(String::from).unwrap_or_else(|| title.clone());
@@ -371,7 +373,9 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
                 let margin = longest + 2 * 86_400_000;
                 (wall(from_ms - margin), wall(to_ms + margin))
             } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
-            for o in recurrence::occurrences(e, zf, zt) {
+            let (occurrences, _) = recurrence::occurrences_for_reminders(e, zf, zt);
+            for o in occurrences {
+                if cancelled(&o) { continue; }
                 let (s, en) = (instant(e, o.start), instant(e, o.end));
                 for (aid, a) in &alerts {
                     if !shown(a) || a["trigger"]["@type"] == "AbsoluteTrigger" { continue; }
@@ -387,9 +391,11 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             let Some(fire) = trigger_time(&a["trigger"], None, None) else { continue };
             if fire < from_ms || fire >= to_ms { continue; }
             let (zf, zt) = if series { (wall(fire - 2 * 86_400_000), wall(fire + 400 * 86_400_000)) } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
-            let mut occ = recurrence::occurrences(e, zf, zt);
-            occ.sort_by_key(|o| o.start);
-            push(occ.iter().find(|o| instant(e, o.end) > fire), aid, fire);
+            let (occ, limited) = recurrence::occurrences_for_reminders(e, zf, zt);
+            let next = occ.iter().find(|o| instant(e, o.end) > fire);
+            if limited && next.is_none() { continue; }
+            if next.is_some_and(cancelled) { continue; }
+            push(next, aid, fire);
         }
     }
     out.sort_by_key(|d| d.fire_ms);
@@ -947,6 +953,48 @@ mod tests {
         let p = build_alerts_patch(Some(&ev), &rows, &Map::new(), &["alert2".to_string()]);
         assert!(p["alerts"].as_object().unwrap().contains_key("alert3"));
         assert_eq!(p["useDefaultAlerts"], false);
+    }
+
+    #[test]
+    fn an_hourly_series_keeps_its_known_absolute_alert_before_the_next_occurrence() {
+        let mut e = ev_with(json!({"absolute":abs("2026-12-14T09:55:00Z")}));
+        e["duration"] = json!("PT5M");
+        e["recurrenceRule"] = json!({"frequency":"hourly"});
+        let fire = ms("2026-12-14T09:55:00");
+        let next = "2026-12-14T10:00:00";
+        let due = due_between(&[e.clone()], &[], fire, fire + 1, true);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].event.ends_with(next));
+        e["recurrenceOverrides"] = json!({(next):{"excluded":true}});
+        assert!(due_between(&[e], &[], fire, fire + 1, true).is_empty());
+    }
+
+    #[test]
+    fn truncated_overrides_cannot_ring_relative_or_absolute_alerts_for_cancellations() {
+        let start = "2026-12-14T09:00:00";
+        let mut e = ev_with(json!({"relative": off("PT0S"), "absolute": abs("2026-12-14T09:00:00Z")}));
+        e["recurrenceRules"] = json!([{"frequency":"daily"}]);
+        let due = |event| due_between(&[event], &[], ms(start) - 1, ms(start) + 1, true);
+        assert_eq!(due(e.clone()).len(), 2);
+        let mut overrides = serde_json::Map::new();
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        for i in 0..recurrence::MAX_OVERRIDES {
+            let date = day + chrono::Duration::days(i as i64);
+            overrides.insert(format!("{date}T09:00:00"), json!({"excluded":true}));
+        }
+        overrides.insert(start.into(), json!({"excluded":true}));
+        e["recurrenceOverrides"] = Value::Object(overrides);
+        assert!(due(e.clone()).is_empty());
+        let later = "2026-12-15T09:00:00";
+        e["alerts"]["absolute"] = abs("2026-12-15T09:00:00Z");
+        let known = due_between(&[e.clone()], &[], ms(later) - 1, ms(later) + 1, true);
+        assert_eq!(known.len(), 2);
+        assert!(known.iter().all(|alert| alert.event.ends_with(later)));
+        let before = "2026-12-15T08:55:00";
+        e["alerts"]["absolute"] = abs("2026-12-15T08:55:00Z");
+        let early = due_between(&[e], &[], ms(before) - 1, ms(before) + 1, true);
+        assert_eq!(early.len(), 1);
+        assert!(early[0].event.ends_with(later));
     }
 
     #[test]

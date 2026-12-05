@@ -67,6 +67,7 @@ pub enum Ask {
     LoseSettings { login: crate::oauth::LoginId, count: usize },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
+    ClaudeExecutable(String),
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
@@ -102,6 +103,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
@@ -575,6 +577,7 @@ impl Shell {
         self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
         self.fm.save_focus = Default::default();
+        self.fm.claude_reply = None;
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -633,6 +636,8 @@ impl Shell {
             Ask::RemoveOldSignIns => ("Remove old saved sign-ins?".into(),
                 "This removes the previous saved sign-ins from this device. Your current accounts and backed-up data are kept.".into(), "Remove"),
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
+                format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
             Ask::OpenLink(url) => {
@@ -717,6 +722,10 @@ impl Shell {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
         if matches!(a, Ask::RepeatUnconfirmedSend) { return self.answer_repeat_send(cx, yes); }
+        if matches!(a, Ask::ClaudeExecutable(_)) {
+            if let Some(reply) = self.fm.claude_reply.take() { let _ = reply.send(yes); }
+            return cx.request_redraw_all();
+        }
         if !yes {
             if matches!(a, Ask::SendWithoutRecovery { .. }) { self.cancel_send_without_recovery(); }
             return cx.request_redraw_all();
@@ -783,6 +792,7 @@ impl Shell {
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::ClaudeExecutable(_) => {}
             Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),

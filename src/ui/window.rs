@@ -291,7 +291,6 @@ pub struct Shell {
     popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
-    pim_full_catch_up: std::collections::HashMap<crate::livesync::View, std::time::Instant>,
     pim_reconnect_pending: HashSet<crate::livesync::View>,
     sender_identities_loading: bool,
     sender_identities_again: bool,
@@ -509,7 +508,6 @@ impl Shell {
             popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
-            pim_full_catch_up: Default::default(),
             pim_reconnect_pending: HashSet::new(),
             sender_identities_loading: false,
             sender_identities_again: false,
@@ -702,7 +700,7 @@ impl Shell {
                     }
                     Err(_) => { crate::livesync::load_failed(view, &client.state_key(), gen); }
                 }
-                if again { sh.catch_up_pim(cx, view); }
+                if again { sh.catch_up_pim(view); }
             });
         }));
     }
@@ -1136,7 +1134,6 @@ impl Shell {
         self.reader_closed();
         self.dismiss_reader_overlays();
         self.rx.cards = Default::default();
-        self.rx.open_auto_read.clear();
         self.rx.carry = None;
         self.reader.clear(0);
         self.reading = false;
@@ -1402,7 +1399,6 @@ impl Shell {
         crate::unified::set_active(client.clone());
         crate::settings_sync::begin(client.clone());
         if let Some(notice) = s.notice { self.status = notice; }
-        self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
         self.load_sender_identities();
         self.contacts_load(false);
@@ -1448,7 +1444,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
-                if sh.close_revoked_editor() { sh.cal_sync(); }
+                if sh.update_revoked_editor() { sh.cal_sync(); }
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });
@@ -1537,7 +1533,7 @@ impl Shell {
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
-        self.ai.supersede_navigation();
+        if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
         self.close_reader(cx);
         self.reading = false;
         self.land_first_page(cx, load, demo_list);
@@ -1577,7 +1573,7 @@ impl Shell {
                     DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
                     DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
-                self.more_landed(cx, &m, Ok(page));
+                self.more_landed(cx, &m, Ok((page, Default::default())));
             }
             (Session::Live { client, .. }, _) => {
                 let c = client.clone();
@@ -1590,8 +1586,9 @@ impl Shell {
         }
     }
 
-    fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::Page) {
-        match mail::more_loaded(m, res).0 {
+    fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::MorePage) {
+        let (landed, error) = mail::more_loaded(m, res);
+        match landed {
             mail::MoreLanded::Dropped => {}
             mail::MoreLanded::Append(start) => {
                 // the rows are taken, not copied; the ones there keep their places
@@ -1600,6 +1597,10 @@ impl Shell {
                 cx.request_redraw_all();
             }
             mail::MoreLanded::Rebuild => self.list_changed(cx),
+        }
+        if let Some(error) = error {
+            self.status = error;
+            cx.request_redraw_all();
         }
     }
 
@@ -1908,12 +1909,12 @@ impl Shell {
                     for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
                 }
                 let threading = crate::msgload::threading(&settings::snapshot());
-                let thread = if let Some((latest, earlier)) = self.rx.demo_thread.split_last() {
+                if let Some(latest) = self.rx.demo_thread.last() {
                     let mut latest = latest.clone();
                     latest["id"] = json!(id);
-                    m = Some(latest.clone());
-                    if threading { earlier.iter().cloned().chain(std::iter::once(latest)).collect() } else { vec![] }
-                } else if threading { self.listed_thread(id) } else { vec![] };
+                    m = Some(latest);
+                }
+                let thread = if threading { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
@@ -1963,24 +1964,21 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         match plan {
-            MarkRead::Now => self.mark_open_conversation(cx, id),
+            MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
             MarkRead::Never => {}
-        }
-    }
-
-    fn mark_open_conversation(&mut self, cx: &mut Cx<'_, Msg>, main: &str) {
-        for id in std::mem::take(&mut self.rx.open_auto_read) {
-            let is_card = id != main && self.reader.conv.as_ref().is_some_and(|c| c.index_of(&id).is_some());
-            if is_card { self.card_read(cx, &id); }
-            else { self.mark_read(cx, &id); }
         }
     }
 
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        if self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)).is_some() { return; }
+        let revision = self.rx.cards.read_pending(id).then(|| self.reader.guard.revision());
+        if let Some(error) = self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)) {
+            self.restore_failed_card_read(id, revision);
+            if revision.is_some() { self.status = error.into(); cx.request_redraw_all(); }
+            return;
+        }
         // the folder counts follow at once (they did not before U5)
         // (not for another account's row: its folders are not the ones counted here)
         let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
@@ -1998,9 +1996,11 @@ impl Shell {
                 crate::ui::actions::undo_counts(&deltas);
                 mail::settle(&revert, false);
                 self.rows_put_back();
+                self.restore_failed_card_read(id, revision);
                 cx.request_redraw_all();
                 return;
             };
+            let marked_id = id.to_owned();
             crate::writeq::seen(crate::writeq::global(), &owner, id, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
@@ -2008,6 +2008,7 @@ impl Shell {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); }
                         Err(e) => {
                             sh.write_failed(cx, &deltas, &revert, &e);
+                            sh.restore_failed_card_read(&marked_id, revision);
                             sh.status = format!("Could not mark the message read: {e}");
                         }
                     }
@@ -2097,7 +2098,7 @@ impl Shell {
 
     /// On reopening the stream, read each loaded view's changes. The full-load fallback
     /// is limited separately for each collection and doesn't slow down successful deltas.
-    fn catch_up_pim(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
+    fn catch_up_pim(&mut self, view: crate::livesync::View) {
         use crate::livesync::{self as sync, Outcome, View::*};
         let Session::Live { client, .. } = &self.session else { return };
         let client = client.clone();
@@ -2118,19 +2119,13 @@ impl Shell {
             self.pim_reconnect_pending.insert(view);
             return;
         }
-        if sync::owner(view) != owner {
-            if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
-            return;
-        }
         let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         std::thread::spawn(move || {
             let Some(result) = sync::run_deltas(view, &client) else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
-                let result = if matches!(result, Outcome::Full) && !sh.allow_full_pim_catch_up(view, cx.now()) {
-                    Outcome::Nothing
-                } else { result };
                 let next = sync::settle(view, &owner, &result);
+                if let Some(deadline) = next.wake { sh.arm_pim_wake(cx.now(), deadline); }
                 if next.full { sh.full_pim_catch_up(cx, view); }
                 if let Outcome::Apply(ds) = result {
                     if next.apply {
@@ -2145,22 +2140,19 @@ impl Shell {
                         cx.request_redraw_all();
                     }
                 }
-                if next.rerun { sh.catch_up_pim(cx, view); }
+                if next.rerun { sh.catch_up_pim(view); }
             });
         });
     }
 
-    fn retry_pim_after_load(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
-        if self.pim_reconnect_pending.remove(&view) { self.catch_up_pim(cx, view); }
+    fn arm_pim_wake(&mut self, now: std::time::Instant, deadline: std::time::Instant) {
+        if self.timers.deadline(Timer::PimWake).is_none_or(|armed| deadline < armed) {
+            self.timers.arm_in(Timer::PimWake, now, deadline.saturating_duration_since(now));
+        }
     }
 
-    fn allow_full_pim_catch_up(&mut self, view: crate::livesync::View, now: std::time::Instant) -> bool {
-        if view == crate::livesync::View::Identities { return true; }
-        if self.pim_full_catch_up.get(&view).is_some_and(|last| now.saturating_duration_since(*last) < Duration::from_secs(15 * 60)) {
-            return false;
-        }
-        self.pim_full_catch_up.insert(view, now);
-        true
+    fn retry_pim_after_load(&mut self, view: crate::livesync::View) {
+        if self.pim_reconnect_pending.remove(&view) { self.catch_up_pim(view); }
     }
 
     fn push_fired(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2168,11 +2160,11 @@ impl Shell {
         let r = refresh_for(types.iter().map(|s| s.as_str()));
         use crate::livesync::View;
         let reconnect = types.contains("Reconnect");
-        if r.identities { self.catch_up_pim(cx, View::Identities); }
+        if r.identities { self.catch_up_pim(View::Identities); }
         if reconnect {
-            if r.contacts { self.catch_up_pim(cx, View::Contacts); }
-            if r.files { self.catch_up_pim(cx, View::Files); }
-            if r.calendar { self.catch_up_pim(cx, View::Calendar); }
+            if r.contacts { self.catch_up_pim(View::Contacts); }
+            if r.files { self.catch_up_pim(View::Files); }
+            if r.calendar { self.catch_up_pim(View::Calendar); }
         } else {
             if r.contacts { self.contacts_load(true); }
             if r.files { self.files_pushed(); }
@@ -2564,7 +2556,7 @@ impl Shell {
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
-            Target::Caption(WinButton::Min) => cx.minimize(),
+            Target::Caption(WinButton::Min) => { self.rx.cards.clear_read_visibility(); cx.minimize(); }
             Target::Rail(RailItem::Account) => {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -2938,7 +2930,8 @@ impl Shell {
             return;
         }
         if self.mlist.key(nav, mods.shift).is_some() {
-            // holding an arrow key passes many rows: the message opens when the cursor rests
+            // The user owns navigation as soon as the cursor moves, even during the open delay.
+            self.ai_context_changed(cx);
             self.timers.arm(Timer::Open, cx.now());
             self.more_if_near_end(cx);
         }
@@ -3172,14 +3165,18 @@ impl Shell {
         // a key moved the keyboard: the control it is on shows its tip after the delay
         if std::mem::take(&mut self.tips.after_key) { self.tip_for_focus(cx); }
         self.tip_timer(cx);
-        for c in self.timers.take_changes() {
-            match c {
+        self.apply_timers(cx);
+        // never on the password or the code: an input method must not see (or keep) a secret
+        self.sync_ime(cx);
+    }
+
+    fn apply_timers(&mut self, cx: &mut Cx<'_, Msg>) {
+        for change in self.timers.take_changes() {
+            match change {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
                 Change::Cancel(t) => { cx.cancel_timer(t.name()); }
             }
         }
-        // never on the password or the code: an input method must not see (or keep) a secret
-        self.sync_ime(cx);
     }
 
     /// The input method follows the caret, including geometry changes while focus stays put.
@@ -4560,6 +4557,7 @@ impl App for Shell {
         let event = menu_key_as_shift_f10(event);
         self.settings_dismiss_external_popup(cx, &event);
         if matches!(event, Event::Focus(false)) {
+            if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
             if let Some(composer) = self.composer.as_mut() { composer.seal_body_edit(); }
         }
         if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_))
@@ -5012,10 +5010,19 @@ impl App for Shell {
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::SigninDiscovery) => self.discover_signin_server(cx),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
-            Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
+            Some(Timer::PimWake) => {
+                let now = cx.now();
+                let (due, next) = crate::livesync::owed_wakes(now);
+                if let Some(deadline) = next { self.arm_pim_wake(now, deadline); }
+                for view in due { self.catch_up_pim(view); }
+            }
+            Some(Timer::ConvMark) => {
+                if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
+                cx.request_redraw_all();
+            }
             Some(Timer::MarkRead) => {
-                if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
-                    self.mark_open_conversation(cx, &id);
+                if let Some(id) = self.reader.mark.fired(&self.reader.guard).filter(|_| self.reader.conv.is_none()) {
+                    self.mark_read(cx, &id);
                     if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
                 }
             }

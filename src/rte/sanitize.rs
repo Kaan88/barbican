@@ -277,6 +277,10 @@ fn font_shorthand(v: &str) -> Vec<String> {
 /// A `style` value reduced to the allowed declarations. Entities are decoded first, whatever
 /// is written out is the decoded value; a declaration that still has an escape is dropped.
 pub fn safe_style(v: &str, inline: bool) -> String {
+    safe_style_with_cids(v, inline, &|_| true)
+}
+
+fn safe_style_with_cids(v: &str, inline: bool, keep_cid: &impl Fn(&str) -> bool) -> String {
     let d = decode_entities(v);
     let decls: Vec<&str> = split_decls(&d);
     // an element set to display:inline paints like an inline one, whatever its tag
@@ -297,7 +301,7 @@ pub fn safe_style(v: &str, inline: bool) -> String {
             let url = url.trim();
             let url = url.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
                 .or_else(|| url.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(url);
-            if super::html::cid_url(url).is_some()
+            if super::html::cid_url(url).is_some_and(|cid| keep_cid(&cid))
                 && !url.contains(['\\', '\'', '"', '(', ')', '<', '>']) { keep.push((*x).to_string()); }
         } else if property_ok(&prop) && style_value_ok(&prop, val.trim(), inline) {
             keep.push((*x).to_string());
@@ -343,12 +347,12 @@ fn id_ok(v: &str) -> bool {
 /// somebody else's text and must not carry them).
 pub fn quoted(h: &str) -> String { quoted_with(h, &[]) }
 
-pub fn quoted_with(h: &str, marks: &[String]) -> String { clean(h, marks, false) }
+pub fn quoted_with(h: &str, marks: &[String]) -> String {
+    clean(h, marks, false, &|_| true)
+}
 
-/// A draft keeps its own marks and existing safe links.
-pub fn draft(h: &str, marks: &[String]) -> String { clean(h, marks, true) }
-
-fn clean(h: &str, draft_marks: &[String], rich: bool) -> String {
+/// A draft keeps its own marks and, in rich mode, existing safe links.
+pub(super) fn clean(h: &str, draft_marks: &[String], rich: bool, keep_cid: &impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(h.len());
     let mut skip: Option<(String, usize)> = None;
     let mut quote_depth = 0usize;
@@ -421,7 +425,7 @@ fn clean(h: &str, draft_marks: &[String], rich: bool) -> String {
             continue;
         }
         let own_links = rich && quote_depth == 0 && !forwarded;
-        let kept = attributes(&name, attrs, own_links);
+        let kept = attributes(&name, attrs, own_links, keep_cid);
         if name == "blockquote" && (quote_depth != 0 || kept.iter().any(|(k, v)| k == "type" && v == "cite")) {
             quote_depth += 1;
         }
@@ -481,7 +485,7 @@ fn attributes_raw(attrs: &str) -> Vec<(String, String)> {
 }
 
 /// The attributes of `tag` that stay, in their order.
-fn attributes(tag: &str, attrs: &str, draft: bool) -> Vec<(String, String)> {
+fn attributes(tag: &str, attrs: &str, draft: bool, keep_cid: &impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     for (k, v) in attributes_raw(attrs) {
         let keep = match k.as_str() {
@@ -500,12 +504,15 @@ fn attributes(tag: &str, attrs: &str, draft: bool) -> Vec<(String, String)> {
                 let value = decode_entities(&v);
                 let ok = if k == "href" { tag == "a" && safe_url(&value, "a", draft) }
                     else { tag == "img" && safe_url(&value, "img", draft) };
-                if ok { out.push((k, value.chars().filter(|c| !c.is_control()).collect())); }
+                if ok {
+                    let url: String = value.chars().filter(|c| !c.is_control()).collect();
+                    if super::html::cid_url(&url).is_none_or(|cid| keep_cid(&cid)) { out.push((k, url)); }
+                }
                 continue;
             }
             "background" if matches!(tag, "table" | "tr" | "td" | "th" | "div" | "body") => {
                 let url = decode_entities(&v);
-                if super::html::cid_url(&url).is_some() { out.push((k, url)); }
+                if super::html::cid_url(&url).is_some_and(|cid| keep_cid(&cid)) { out.push((k, url)); }
                 continue;
             }
             "alt" | "title" => { out.push((k, decode_entities(&v))); continue; }
@@ -515,7 +522,7 @@ fn attributes(tag: &str, attrs: &str, draft: bool) -> Vec<(String, String)> {
             "size" => matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"),
             "bgcolor" | "color" | "face" => !v.to_ascii_lowercase().contains("transparent") && (token_ok(&v) || (v.starts_with('#') && v.len() <= 7)),
             "style" => {
-                let s = safe_style(&v, !BLOCK_TAGS.contains(&tag));
+                let s = safe_style_with_cids(&v, !BLOCK_TAGS.contains(&tag), keep_cid);
                 if s.is_empty() { continue; }
                 out.push((k, s));
                 continue;
@@ -586,7 +593,7 @@ mod tests {
     fn the_composers_own_marks_stay_other_comments_go() {
         assert_eq!(quoted("<!--bb-open--><!-- x --><p>t</p><!--bb-fwd--><!--/bb-fwd-->"), "<p>t</p>");
         let keep = ["<!--bb-open:abc-->".to_string()];
-        assert_eq!(super::draft("<!--bb-open:abc--><!--bb-open:abd--><p>t</p>", &keep), "<!--bb-open:abc--><p>t</p>");
+        assert_eq!(super::clean("<!--bb-open:abc--><!--bb-open:abd--><p>t</p>", &keep, true, &|_| true), "<!--bb-open:abc--><p>t</p>");
     }
 
     #[test]

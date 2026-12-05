@@ -12,6 +12,7 @@
 //! The file is written whole or not at all (`settings::write_file`).
 
 use crate::jmap::{Attachment, Outgoing};
+use std::collections::HashSet;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -127,18 +128,16 @@ impl Entry {
             return (plain(), Vec::new(), parts.is_empty());
         };
         let cids = html::cid_references(source);
-        if cids.iter().any(|id| !parts.iter().any(|(cid, ..)| cid == id)) {
-            return fallback();
-        }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         if parts.iter().any(|(cid, blob, _, mime, _)| {
             cid.is_empty() || blob.is_empty() || mime.is_empty()
-                || !cids.contains(cid) || !ids.insert(cid)
+                || !cids.contains(cid) || !ids.insert(cid.as_str())
         }) { return fallback(); }
         let inline: Vec<_> = parts.iter().map(|(cid, blob, name, mime, size)| (
             cid.clone(), Attachment { blob_id: blob.clone(), name: name.clone(), mime: mime.clone(), size: *size }
         )).collect();
-        let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+        let cleaned = html::clean_draft_html_with_cids(source, |cid| ids.contains(cid));
+        let mut doc = Doc { blocks: html::import_with_quotes(&cleaned) };
         if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
         let quoted = crate::compose::bind_inline(&mut doc, &inline);
         if inline.iter().any(|(cid, _)| !quoted.iter().any(|(q, _)| q == cid)
@@ -150,6 +149,10 @@ impl Entry {
 
     /// Rebuild the editor document and determine whether the saved server version can be replaced.
     pub fn document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+        self.restore_document(&mut HashSet::new())
+    }
+
+    fn restore_document(&self, omitted_quotes: &mut HashSet<String>) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         if !self.rich_origin { return self.legacy_document(); }
         use crate::rte::{html, model::{Doc, Kind}};
@@ -173,7 +176,7 @@ impl Entry {
         };
         let cids = html::rich_cid_references(source);
         let parts = self.inline.as_deref().unwrap_or_default();
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         let inline: Vec<_> = parts.iter().filter_map(|(cid, blob, name, mime, size)| {
             let cid = html::content_id(cid);
             let part = recover_attachment(blob, name, mime, *size)?;
@@ -185,19 +188,46 @@ impl Entry {
         let mut quoted = crate::compose::bind_inline(&mut doc, &inline);
         let rendered = html::rich_cid_references(&html::export(&doc));
         quoted.retain(|(cid, _)| rendered.contains(cid));
-        let mut owned: std::collections::HashSet<String> = quoted.iter().map(|(cid, _)| cid.clone()).collect();
+        let mut owned: HashSet<String> = quoted.iter().map(|(cid, _)| cid.clone()).collect();
         owned.extend(doc.blocks.iter().filter_map(|b| {
             let Kind::Image(image) = &b.kind else { return None; };
             let cid = image.cid.as_ref()?;
             (image.blob_id.is_some() && rendered.contains(cid)).then(|| cid.clone())
         }));
         if rendered.iter().any(|cid| !owned.contains(cid)) || cids.iter().any(|cid| !owned.contains(cid)) {
+            // An absent reference in the original quote can be discarded. A recorded
+            // but invalid part or a CID used by the draft itself still protects the server copy.
+            for block in &doc.blocks {
+                if let Kind::Quoted { html: original, .. } = &block.kind {
+                    omitted_quotes.extend(html::rich_cid_references(original).into_iter().filter(|cid| {
+                        !owned.contains(cid) && parts.iter().all(|(id, ..)| html::content_id(id) != cid)
+                    }));
+                }
+            }
+            for block in &doc.blocks {
+                if let Kind::Image(image) = &block.kind {
+                    if let Some(cid) = &image.cid { omitted_quotes.remove(cid); }
+                }
+                for run in &block.runs {
+                    if let Some(cid) = run.marks.link.as_deref().and_then(html::rich_cid_url) {
+                        omitted_quotes.remove(cid.as_ref());
+                    }
+                }
+            }
+            if !omitted_quotes.is_empty() {
+                for block in &mut doc.blocks {
+                    if let Kind::Quoted { html: original, text, .. } = &mut block.kind {
+                        *original = html::clean_quote_html_with_cids(original, |cid| !omitted_quotes.contains(cid));
+                        *text = html::remove_cid_suffixes(text, omitted_quotes);
+                    }
+                }
+            }
             html::remove_cid_uses(&mut doc, |cid| !owned.contains(cid));
         }
         let complete = !self.incomplete_shape && self.inline.is_some() && inline.len() == parts.len()
             && attachments_complete
             && parts.iter().all(|(_, _, _, mime, _)| !mime.is_empty())
-            && cids.iter().all(|cid| owned.contains(cid))
+            && cids.iter().all(|cid| owned.contains(cid) || omitted_quotes.contains(cid))
             && inline.iter().all(|(cid, _)| owned.contains(cid));
         (doc, quoted, complete)
     }
@@ -205,7 +235,8 @@ impl Entry {
     /// What a save of a recovered draft sends.
     pub fn to_outgoing(&self) -> Outgoing {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
-        let (mut doc, quoted, complete) = self.document();
+        let mut omitted_quotes = HashSet::new();
+        let (mut doc, quoted, complete) = self.restore_document(&mut omitted_quotes);
         for block in &mut doc.blocks {
             if block.kind == crate::rte::model::Kind::Para {
                 for run in &mut block.runs {
@@ -222,7 +253,7 @@ impl Entry {
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         let mut attachments = self.attachments();
         if self.rich_origin && !self.reassigned {
-            let mut used = std::collections::HashSet::new();
+            let mut used = HashSet::new();
             for (cid, blob, name, mime, size) in self.inline.iter().flatten() {
                 let cid = crate::rte::html::content_id(cid);
                 let Some(part) = recover_attachment(blob, name, mime, *size) else { continue; };
@@ -236,13 +267,14 @@ impl Entry {
             let retained = html.as_deref().map(crate::rte::html::rich_cid_references).unwrap_or_default();
             let dangling = self.html.as_deref().map(crate::rte::html::rich_cid_references).unwrap_or_default()
                 .into_iter().chain(self.inline.iter().flatten().map(|(cid, ..)| crate::rte::html::content_id(cid).to_owned()))
-                .filter(|cid| !retained.contains(cid)).collect::<std::collections::HashSet<_>>();
+                .filter(|cid| !retained.contains(cid)).collect::<HashSet<_>>();
             if !dangling.is_empty() {
                 text = std::borrow::Cow::Owned(crate::rte::html::remove_cid_suffixes(&text, &dangling));
             }
         }
         let forward_cid_attachments = self.forward_cid_attachments.iter()
             .filter(|cid| inline.iter().any(|(id, _)| id == *cid)).cloned().collect();
+        let missing_files = self.files_for_restore(&omitted_quotes);
         Outgoing {
             operation_scope: Some(self.id.clone()),
             rich_compose: Some(self.rich_origin),
@@ -257,7 +289,7 @@ impl Entry {
             from_override: self.from_override.clone(), sub_address: self.sub_address.clone(),
             read_receipt: self.read_receipt, keywords: self.keywords.clone(), assistant_origins: self.assistant_origins.clone(),
             identity_id: (!self.reassigned && !self.from_id.is_empty()).then(|| self.from_id.clone()),
-            missing_attachments: self.missing_for_restore(), missing_files: self.files_for_restore(),
+            missing_attachments: attachment_warning(&missing_files).or_else(|| self.missing.clone()), missing_files,
             draft_signature: crate::rte::html::signature_lines(&doc),
             ..Default::default()
         }
@@ -272,7 +304,7 @@ impl Entry {
         refs
     }
 
-    fn files_for_restore(&self) -> Vec<(String, usize)> {
+    fn files_for_restore(&self, omitted_quotes: &HashSet<String>) -> Vec<(String, usize)> {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         let mut files = self.missing_files.clone();
         if self.reassigned {
@@ -284,18 +316,15 @@ impl Entry {
             files.extend(self.inline.iter().flatten().filter(|(_, blob, ..)| blob.is_empty())
                 .map(|(cid, _, name, _, size)| (missing_name(if name.is_empty() { cid } else { name }), *size)));
             if let Some(html) = self.html.as_deref() {
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 for cid in crate::rte::html::rich_cid_references(html) {
-                    if self.inline.iter().flatten().all(|(id, ..)| crate::rte::html::content_id(id) != cid)
+                    if !omitted_quotes.contains(&cid)
+                        && self.inline.iter().flatten().all(|(id, ..)| crate::rte::html::content_id(id) != cid)
                         && seen.insert(cid.clone()) { files.push((cid, 0)); }
                 }
             }
         }
         files
-    }
-
-    pub fn missing_for_restore(&self) -> Option<String> {
-        attachment_warning(&self.files_for_restore()).or_else(|| self.missing.clone())
     }
 
     fn to_json(&self) -> Value {
@@ -854,6 +883,42 @@ mod tests {
         std::fs::remove_file(dir).unwrap();
         put_at(&path, entry.clone()).unwrap();
         assert_eq!(read_at(&path)[0].id, entry.id);
+    }
+
+    #[test]
+    fn a_missing_quoted_picture_keeps_rich_html_and_replaces_the_same_draft() {
+        for rich_origin in [false, true] {
+            missing_quoted_picture(rich_origin);
+        }
+    }
+
+    fn missing_quoted_picture(rich_origin: bool) {
+        let _off_after_restart = crate::compose::RichEditorScope::for_mode(false);
+        let mut out = sample("img", "a").to_outgoing();
+        out.rich_compose = Some(rich_origin);
+        out.html = Some(concat!(
+            "<p><strong>Edited</strong></p><blockquote type=\"cite\">",
+            "<div background=\"cid:missing\" style=\"color:red;background-image:url(cid:missing)\">Quoted</div>",
+            "<img src=\"cid:missing\"><img src=\"cid:keep\"></blockquote>"
+        ).into());
+        out.inline = vec![("keep".into(), Attachment {
+            blob_id: "image-blob".into(), name: "logo.png".into(), mime: "image/png".into(), size: 123,
+        })];
+        let path = tmp(if rich_origin { "missing-quote-image-rich" } else { "missing-quote-image" });
+        let entry = Entry::from_outgoing("img", "a", "Reply", "e1", 0, &out);
+        put_at(&path, entry).unwrap();
+        let recovered = read_at(&path)[0].to_outgoing();
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("d7"));
+        assert_eq!(recovered.rich_compose, Some(rich_origin));
+        assert!(recovered.missing_files.is_empty());
+        assert!(recovered.missing_attachments.is_none());
+        let html = recovered.html.unwrap();
+        assert!(html.contains("<strong>Edited</strong>"));
+        assert!(html.contains("color:red") && html.contains("Quoted"));
+        assert!(html.contains("cid:keep") && !html.contains("cid:missing"));
+        assert_eq!(recovered.inline.len(), 1);
+        assert_eq!(recovered.inline[0].0, "keep");
+        assert_eq!(recovered.inline[0].1.blob_id, "image-blob");
     }
 
     #[test]

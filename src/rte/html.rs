@@ -1748,9 +1748,16 @@ fn fwd_close() -> String { format!("<!--/bb-fwd:{}-->", mark_token()) }
 
 /// A saved draft's HTML cleaned (as [`clean_quoted_html`]) with this installation's marks kept.
 pub fn clean_draft_html(h: &str) -> String {
+    clean_draft_html_with_cids(h, |_| true)
+}
+
+pub fn clean_draft_html_with_cids(h: &str, keep_cid: impl Fn(&str) -> bool) -> String {
     let marks = [open_mark(), fwd_open(), fwd_close()];
-    if crate::compose::rich_editor_enabled() { super::sanitize::draft(h, &marks) }
-    else { super::sanitize::quoted_with(h, &marks) }.trim().to_string()
+    super::sanitize::clean(h, &marks, crate::compose::rich_editor_enabled(), &keep_cid).trim().to_string()
+}
+
+pub(crate) fn clean_quote_html_with_cids(h: &str, keep_cid: impl Fn(&str) -> bool) -> String {
+    super::sanitize::clean(h, &[], false, &keep_cid)
 }
 
 /// `h` without the marks only a draft carries (a sent message has no use for them): every

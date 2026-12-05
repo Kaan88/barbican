@@ -112,18 +112,9 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     assert!(!requests[1].contains("Take tea"));
 }
 
-const LOCAL: &str = "http://127.0.0.1:18090";
 fn connect(user: &str, pass_env: &str) -> Arc<Client> {
     let pass = std::env::var(pass_env).expect("set the local fixture account's password");
-    let mut c = Client::connect(LOCAL, user, &pass, "").expect("local Stalwart");
-    for k in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        if let Some(path) = c.session[k].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) {
-            c.session[k] = json!(format!("{LOCAL}/{path}"));
-        }
-        if let Some(u) = c.session[k].as_str() { assert!(u.starts_with(&format!("{LOCAL}/"))); }
-    }
-    c.set_live_session(c.session.clone());
-    Arc::new(c)
+    Arc::new(crate::live_stalwart::connect(user, &pass))
 }
 
 fn reply(c: &Client) -> Value {
@@ -351,11 +342,12 @@ fn live_round3_automatic_requires_approval() {
     let r = fixture_method(&alice, cap, "Email/import", json!({"emails":{"m":{"blobId":blob, "mailboxIds":{inbox:true}}}}));
     let imported = Imported(&alice, r["created"]["m"]["id"].as_str().unwrap().into());
     let id = imported.1.clone();
+    let prior_approvals = decline.asked().len();
     for patch in [json!({"mailboxIds": {trash:true}}),
         json!({format!("mailboxIds/{inbox}"):null, format!("mailboxIds/{trash}"):true})] {
         assert!(tool(&auto, "jmap_request", json!({"calls":[{"name":"Email/set", "args":{
             "accountId": alice.account, "update": {id.clone():patch}}}]})).unwrap().contains("read-only"));
-        assert!(decline.asked().is_empty());
+        assert_eq!(decline.asked().len(), prior_approvals);
         let r = fixture_method(&alice, cap, "Email/get", json!({"ids":[id], "properties":["mailboxIds"]}));
         assert_eq!(r["list"][0]["mailboxIds"], json!({inbox:true}));
     }

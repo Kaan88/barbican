@@ -24,12 +24,13 @@ Sizes: S = up to 2 days, M = up to a week, L = several weeks. Two tracks ran sid
 
 ## Order from here (2026-12-04)
 
-`spec/parity.csv` records parity row by row. The v33 audit re-checked all 98 open rows against main `cb34cd1` using Rust call sites, the catalogue's Bulwark references, PLAN.md and the background demo's Settings dump. After the v35 archive the 361 rows read 232 done, 16 partial, 53 deferred and 60 wont-do. The release table and phase lists below are historical.
+`spec/parity.csv` records parity row by row. The v33 audit re-checked all 98 open rows against main `cb34cd1` using Rust call sites, the catalogue's Bulwark references, PLAN.md and the background demo's Settings dump. After the v35 catch-up the 361 rows read 234 done, 14 partial, 53 deferred and 60 wont-do. The release table and phase lists below are historical.
 
 Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVAL.md (the toolkit move), docs/AI-ASSISTANT-SPEC.md (AI milestones M1-M15), docs/mockups/ (the approved look), PLAN.md (lane notes), review/fable/report.md in the coordinator's folder (the design review).
 
 **Merged since the v29 catalogue audit**
 
+- Explorer file drops route to the composer, Files and Calendar [G-102]. Settings includes the nested tags switch [S-nestedTags].
 - Mail groups rows by conversation in folders, search, shared accounts and unified views. The reader has TNEF, source, forward as EML, Save to Files, quick rules, phishing with Undo and search highlights. Folder controls, tree read, import/export, cross-account copy, hover actions and pins are wired.
 - Calendar has invitation updates and cancellation, capped all-day rows, local iCalendar import, webcal refresh and reminders across sign-ins. Files has native and WebView2 previews, thumbnails, selection, conflict handling and ZIP download. Live updates outside mail and persisted notices are in place (shared mailboxes and shared calendars are archived since, see docs/ARCHIVE.md).
 - The composer has spelling, custom send times, priority and CID restoration for supported drafts. Settings includes the rule editor, vacation templates, account details, security, storage and protocol handling. The assistant has the new tools and core, Claude Code bridge, docked panel, writing help and provider settings. (Templates, classifications and @mentions are archived since, see docs/ARCHIVE.md.)
@@ -39,11 +40,9 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058]
 2. **Visual signature editor (S).** Signatures are edited as HTML source today; the visual editor comes with the rich composer. [G-024]
 3. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257); the panel's chat, cards and approvals are built. [AI-M13]
-4. **Explorer drag and drop (M).** Toolkit `file_drop_points` (#251) is on main; wiring the drop and the owner's hand check remain. [G-102]
-5. **Menu and focus adoption (M).** Preserve the Move filter in a cascade, move the address overflow items into the toolkit, and reuse Dropdown Tab and focus routing. [T-003, T-005, T-007]
-6. **Windows IME hand check (S).** Composition, candidate placement and the caret with a real IME. [G-091]
+4. **Menu and focus adoption (M).** Preserve the Move filter in a cascade and verify the address overflow actions end to end. Address overflow uses `RowControls::more_items_full`. Calendar dropdowns share an app focus helper. [T-003, T-005, T-007]
+5. **Windows IME hand check (S).** Composition, candidate placement and the caret with a real IME. [G-091]
 
-The nested tags switch (S-nestedTags) is in progress in its own lane. [S-nestedTags]
 
 The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, templates, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
 

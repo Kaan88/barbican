@@ -673,6 +673,10 @@ fn vals(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().
 /// Text of one address entry: its components or flat RFC 9553 / legacy fields.
 pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "room", "direction", "landmark", "subdistrict", "district"];
 
+pub(crate) fn formatted_address(a: &Value) -> Option<&str> {
+    ["full", "fullAddress"].iter().find_map(|key| a[*key].as_str().filter(|s| !s.trim().is_empty()))
+}
+
 pub fn address_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, false) }
 
 pub(crate) fn address_detail_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, true) }
@@ -762,8 +766,8 @@ fn one(c: &Value) -> String {
                 .filter_map(|c| c["value"].as_str())
                 .map(encode_value).collect::<Vec<_>>().join(",")
         }).collect();
-        if parts.iter().all(String::is_empty) {
-            parts[2] = encode_value(a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or(""));
+        if parts[2].is_empty() {
+            parts[2] = encode_value(formatted_address(&a).unwrap_or(""));
         }
         l.push(format!("ADR{}:{}", params_str(&p), parts.join(";")));
     }

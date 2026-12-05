@@ -377,11 +377,24 @@ fn users() -> Vec<String> {
 
 /// Every source of the unified view (connects logins that are not yet pooled).
 pub fn sources() -> Vec<Source> {
-    let handles: Vec<_> = users().into_iter().map(|user| std::thread::spawn(move || {
-        let c = client(&user)?;
-        Some(Source { user, account: c.account.clone(), client: c, shared: false })
-    })).collect();
-    handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    discover_sources(users(), client, crate::oauth::login_label).0
+}
+
+pub(crate) fn discover_sources(users: Vec<String>, connect: fn(&str) -> Option<Arc<Client>>, label: fn(&str) -> String) -> (Vec<Source>, SourceFailures) {
+    let handles: Vec<_> = users.into_iter().map(|user| {
+        let lookup = user.clone();
+        (user, std::thread::spawn(move || connect(&lookup).filter(|c| !c.is_rejected())))
+    }).collect();
+    let (mut sources, mut failures) = (Vec::new(), HashMap::new());
+    for (user, handle) in handles {
+        if let Ok(Some(c)) = handle.join() {
+            sources.push(Source { user, account: c.account.clone(), client: c, shared: false });
+        } else {
+            let error = format!("{}: Could not connect to this account.", label(&user));
+            failures.insert(user, error);
+        }
+    }
+    (sources, failures)
 }
 
 /// Bulwark dedupeUnifiedAccounts, per account: a JMAP account reachable through several
@@ -418,6 +431,11 @@ fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Va
     (!conditions.is_empty()).then(|| json!({"operator": "OR", "conditions": conditions}))
 }
 
+fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Option<Vec<String>> {
+    if src.shared { return None; }
+    crate::shared_mail::all_folder_ids(prefs, &src.client.account_scope(), Some(&src.client))
+}
+
 /// One page of a source's inbox (optionally narrowed by a text search).
 fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, all_mail: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
@@ -425,8 +443,13 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
     let filter = if all_mail {
         let mut conditions = Vec::new();
-        let prefs = crate::settings::Settings::load();
-        let configured = (!src.shared).then(|| crate::shared_mail::ids(&prefs, crate::shared_mail::ALL_FOLDERS, &src.client.state_key())).flatten();
+        let mut prefs = crate::settings::Settings::load();
+        if crate::shared_mail::migrate_all_folders(&mut prefs.prefs, Some(&src.client)) {
+            crate::settings::with_live(|s| {
+                if crate::shared_mail::migrate_all_folders(&mut s.prefs, Some(&src.client)) { s.save(); }
+            });
+        }
+        let configured = configured_all_folders(&prefs, src);
         let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
         conditions.push(scope);
         if let Some(t) = text {
@@ -571,27 +594,44 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
 pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool) -> Result<Page, String> {
-    let srcs = sources();
-    if srcs.is_empty() { return Err("No account is connected.".into()); }
+    let (page, failures) = fetch_partial(text, pos, limit, default_limit, collapse, all_mail)?;
+    if page.0.is_empty() && !failures.is_empty() { Err(source_errors(&failures)) } else { Ok(page) }
+}
+
+/// The paging caller needs to distinguish a source that failed from one that returned no rows.
+pub type SourceFailures = HashMap<String, String>;
+
+pub fn source_errors(failures: &SourceFailures) -> String {
+    let mut messages: Vec<_> = failures.values().map(String::as_str).collect();
+    messages.sort_unstable();
+    messages.join("; ")
+}
+
+pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool)
+    -> Result<(Page, SourceFailures), String>
+{
+    let (srcs, mut failures) = discover_sources(users(), client, crate::oauth::login_label);
+    if srcs.is_empty() && failures.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
-        let p = pos.get(&s.key()).copied().unwrap_or(0);
-        let l = limit.get(&s.key()).copied().unwrap_or(default_limit).max(1);
+        let key = s.key();
+        let p = pos.get(&key).copied().unwrap_or(0);
+        let l = limit.get(&key).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
-        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, collapse, all_mail)))
+        let name = if s.shared { format!("{} ({})", s.client.username, s.account) } else { s.client.username.clone() };
+        let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, all_mail));
+        (key, name, job)
     }).collect();
-    let (mut all, mut total, mut threads, mut errs) = (vec![], 0, HashMap::new(), vec![]);
+    let (mut all, mut total, mut threads) = (vec![], 0, HashMap::new());
     let mut counts = HashMap::new();
-    for h in handles {
-        let Ok((key, res)) = h.join() else { errs.push("thread panicked".to_string()); continue };
-        match res {
+    for (key, name, job) in handles {
+        match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
             Ok((e, t, th, unread)) => { all.extend(e); total += t; threads.extend(th); counts.insert(key, unread); }
-            Err(e) => errs.push(e),
+            Err(e) => { failures.insert(key, format!("{name}: {e}")); }
         }
     }
-    if all.is_empty() && !errs.is_empty() { return Err(errs.join("; ")); }
     UNREAD.lock().unwrap().get_or_insert_with(HashMap::new).extend(counts);
     merge_sorted(&mut all);
-    Ok((all, total, threads))
+    Ok(((all, total, threads), failures))
 }
 
 /// Refresh the inbox unread count of every source (for the folder badge).
@@ -729,6 +769,71 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_mail_queries_use_the_folder_settings_scope() {
+        let c = Arc::new(Client::fake("https://mail.example.test", "own", &[], |_| unreachable!()));
+        let mut settings = crate::settings::Settings::with_prefs(Default::default());
+        settings.prefs.insert(crate::shared_mail::ALL_FOLDERS.into(), json!({(c.account_scope()): ["archive"]}));
+        let src = Source { user: c.login_key().into(), client: c, account: "own".into(), shared: false };
+        let boxes = [json!({"id":"inbox","role":"inbox"}), json!({"id":"archive","role":"archive"})];
+        assert_eq!(all_mail_scope(&boxes, configured_all_folders(&settings, &src)),
+            Some(json!({"operator":"OR","conditions":[{"inMailbox":"archive"}]})));
+        let src = Source { shared: true, ..src };
+        assert_eq!(all_mail_scope(&boxes, configured_all_folders(&settings, &src)),
+            Some(json!({"operator":"OR","conditions":[{"inMailbox":"inbox"}]})));
+    }
+
+    #[test]
+    fn historical_server_keys_migrate_to_the_login_uuid_in_live_prefs_and_backups() {
+        let _scope = crate::settings::CacheScope::new();
+        let c = Arc::new(Client::fake("https://mail.test/path", "own", &[], |_| unreachable!()));
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let legacy = format!("{}\n{}\n{}", c.base, c.username, c.account);
+        let old = [format!("account:{legacy}"), legacy, "account:https://mail.test\nown".into()];
+        let owner = c.account_scope();
+        let src = Source { user: c.login_key().into(), client: c.clone(), account: c.account.clone(), shared: false };
+        for alias in old {
+            let map = json!({(key):{(alias.clone()):["archive"]}});
+            let mut prefs = crate::settings::Settings::with_prefs(map.as_object().unwrap().clone());
+            assert_eq!(configured_all_folders(&prefs, &src), Some(vec!["archive".into()]));
+            assert!(crate::shared_mail::migrate_all_folders(&mut prefs.prefs, Some(&c)));
+            assert_eq!(prefs.prefs[key][&owner], json!(["archive"]));
+            assert!(prefs.prefs[key].get(&alias).is_none());
+            let mut dst = crate::settings::Settings::with_prefs(Default::default());
+            dst.import_backup_for(&json!({"app":"mdmail","settings":map}), Some(&c)).unwrap();
+            assert_eq!(dst.prefs[key][&owner], json!(["archive"]));
+            assert!(dst.prefs[key].get(&alias).is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_all_mail_scope_survives_disk_load_and_backup_import() {
+        let scope = crate::settings::CacheScope::new();
+        let c = Arc::new(Client::fake("https://mail.test", "own", &[], |_| unreachable!()));
+        let old = c.state_key();
+        let new = c.account_scope();
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let src = Source { user: c.login_key().into(), client: c, account: "own".into(), shared: false };
+        let legacy = json!({(key): {(old.clone()): ["archive"]}});
+        assert_eq!(configured_all_folders(&crate::settings::Settings::with_prefs(legacy.as_object().unwrap().clone()), &src), Some(vec!["archive".into()]));
+        std::fs::write(scope.file(), legacy.to_string()).unwrap();
+        let mut prefs = crate::settings::Settings::load();
+        assert_eq!(configured_all_folders(&prefs, &src), Some(vec!["archive".into()]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let saved = loop {
+            let value: Value = serde_json::from_slice(&std::fs::read(scope.file()).unwrap()).unwrap();
+            if value[key].get(&new).is_some() { break value; }
+            assert!(std::time::Instant::now() < deadline, "migration must schedule its own save");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(saved[key][&new], json!(["archive"]));
+        assert!(saved[key].get(&old).is_none());
+        let backup = json!({"app":"mdmail", "settings":{(key):{(old):[]}}});
+        assert_eq!(prefs.import(&backup).unwrap(), 0);
+        assert_eq!(configured_all_folders(&prefs, &src), Some(vec![]));
+        assert_eq!(prefs.prefs[key][&new], json!([]));
+    }
 
     #[test]
     fn a_shared_folder_groups_locally_and_stamps_every_action_member() {

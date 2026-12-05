@@ -37,6 +37,7 @@ pub type Applied = (String, String, String, Delta);
 struct Book { owner: String, states: HashMap<(String, String), String>, complete: bool, unfollowed: bool }
 
 /// A full load a delta asked for that has not landed after this long no longer holds the view.
+const FULL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const LOAD_STALE: Duration = Duration::from_secs(90);
 
 /// The views' recorded states, and which deltas are running.
@@ -47,6 +48,8 @@ pub struct Ledger {
     again: HashSet<View>,
     /// Views waiting for the full load a delta asked for (since when).
     loading: HashMap<View, Instant>,
+    full_owed: HashSet<View>,
+    full_succeeded: HashMap<View, Instant>,
     /// Views whose push type the server refused: nothing keeps them fresh this session, however
     /// they were loaded (cleared by a sign-out or another account).
     unfollowable: HashSet<View>,
@@ -57,7 +60,7 @@ pub struct Ledger {
 
 /// What to do once a delta's outcome is in (see [`Ledger::settle`]).
 #[derive(Debug, Default, PartialEq)]
-pub struct Settle { pub full: bool, pub apply: bool, pub rerun: bool }
+pub struct Settle { pub full: bool, pub apply: bool, pub rerun: bool, pub wake: Option<Instant> }
 
 /// Whether a load's result may be drawn or must be dropped (see [`Ledger::landing`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +93,9 @@ impl Ledger {
         if !self.newest_load(view, gen) { return false; }
         let states = states.iter().map(|(t, a, s)| ((t.clone(), a.clone()), s.clone())).collect();
         self.books.insert(view, Book { owner: owner.to_string(), states, complete, unfollowed: false });
+        if complete && self.full_owed.remove(&view) {
+            self.full_succeeded.insert(view, Instant::now());
+        }
         true
     }
 
@@ -114,7 +120,7 @@ impl Ledger {
     /// What livesync can say about keeping `view` fresh while it holds `owner`'s data.
     pub fn health(&self, view: View, owner: &str) -> Health {
         let Some(b) = self.books.get(&view).filter(|b| b.owner == owner) else { return Health::default() };
-        Health { states: !b.states.is_empty(), complete: b.complete, followed: !b.unfollowed && !self.unfollowable.contains(&view) }
+        Health { states: !b.states.is_empty(), complete: b.complete && !self.full_owed.contains(&view), followed: !b.unfollowed && !self.unfollowable.contains(&view) }
     }
 
     /// A delta found that the view's changes cannot be read from the server: push can no longer
@@ -162,6 +168,11 @@ impl Ledger {
     #[cfg(test)]
     pub fn forget(&mut self, view: View) { self.books.remove(&view); }
 
+    fn catch_up_steps(&self, view: View, owner: &str) -> Option<Vec<Step>> {
+        if self.full_owed.contains(&view) || !self.health(view, owner).complete { return None; }
+        self.steps(view, owner)
+    }
+
     /// A delta of `view` may start; `false` when one runs or its full load has not landed (it
     /// runs again once that ends, so a push that came in meanwhile is not lost and two deltas
     /// never race from one state). A full load that never landed stops holding it after a while.
@@ -182,15 +193,42 @@ impl Ledger {
         self.again.remove(&view)
     }
 
+    fn full_deadline(&self, view: View) -> Option<Instant> {
+        (view != View::Identities && self.full_owed.contains(&view)).then_some(())?;
+        self.full_succeeded.get(&view).map(|succeeded| *succeeded + FULL_INTERVAL)
+    }
+
+    fn owed_wakes(&self, now: Instant) -> (Vec<View>, Option<Instant>) {
+        let (mut due, mut next) = (Vec::new(), None);
+        for &view in &self.full_owed {
+            let Some(at) = self.full_deadline(view) else { continue };
+            if at <= now {
+                if !self.running.contains(&view) { due.push(view); }
+            } else {
+                next = Some(next.map_or(at, |previous: Instant| previous.min(at)));
+            }
+        }
+        (due, next)
+    }
+
     /// A delta's outcome is in. `current`: the session is still `owner`'s. Applies only while the
     /// view holds `owner`'s data at the delta's starting states; losing to a full load that landed
     /// meanwhile reruns it from the new states; asking for the full load keeps the view busy.
     pub fn settle(&mut self, view: View, owner: &str, current: bool, outcome: &Outcome, now: Instant) -> Settle {
         let holds = current && self.owner(view) == owner;
         let mut s = Settle::default();
+        if current && matches!(outcome, Outcome::Full) {
+            self.full_owed.insert(view);
+            s.wake = self.full_deadline(view).filter(|deadline| *deadline > now);
+            if s.wake.is_none() {
+                self.loading.insert(view, now);
+                s.full = true;
+                return s;
+            }
+        }
         if holds {
             match outcome {
-                Outcome::Full => { self.loading.insert(view, now); s.full = true; return s; }
+                Outcome::Full => {}
                 Outcome::Nothing => {}
                 // the changes could not be read: push no longer keeps the view fresh, the next
                 // visit loads it in full ("opening the view catches up")
@@ -322,9 +360,6 @@ pub fn loaded(view: View, owner: &str, states: &[Step], complete: bool, gen: u64
         if seen { l.finish(view) } else { false }
     })
 }
-
-/// Whose data `view` holds ("" none).
-pub fn owner(view: View) -> String { with(|l| l.owner(view)) }
 
 /// Data types the app follows over push (RFC 8620 §7.3 `types`).
 const PUSH_TYPES: [&str; 5] = ["Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission"];
@@ -486,7 +521,7 @@ pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
     if !current().is_some_and(|active| std::ptr::eq(active.as_ref(), c)) { return None; }
     let steps = with(|l| {
         if !l.begin(view, Instant::now()) { return None; }
-        Some(l.steps(view, &owner).filter(|_| l.health(view, &owner).complete))
+        Some(l.catch_up_steps(view, &owner))
     })?;
     Some(steps.map_or(Outcome::Full, |steps| run(c, &steps, |ty| view_props(view, ty))))
 }
@@ -496,6 +531,8 @@ pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
 pub fn settle(view: View, owner: &str, outcome: &Outcome) -> Settle {
     with(|l| l.settle(view, owner, is_current(owner), outcome, Instant::now()))
 }
+
+pub fn owed_wakes(now: Instant) -> (Vec<View>, Option<Instant>) { with(|l| l.owed_wakes(now)) }
 
 // ---------------- identities ----------------
 
@@ -825,11 +862,52 @@ mod tests {
         assert!(l.finish(View::Calendar));
         assert!(l.begin(View::Calendar, now));
         assert!(!l.finish(View::Calendar));
-        // a load that never lands stops holding the view
-        assert!(l.begin(View::Calendar, now));
-        l.settle(View::Calendar, "ann", true, &Outcome::Full, now);
-        assert!(!l.begin(View::Calendar, now + Duration::from_secs(10)));
-        assert!(l.begin(View::Calendar, now + LOAD_STALE + Duration::from_secs(1)));
+        // A later fallback that never lands stops holding the view.
+        let later = l.full_succeeded[&View::Calendar] + FULL_INTERVAL;
+        assert!(l.begin(View::Calendar, later));
+        assert!(l.settle(View::Calendar, "ann", true, &Outcome::Full, later).full);
+        assert!(!l.begin(View::Calendar, later + Duration::from_secs(10)));
+        assert!(l.begin(View::Calendar, later + LOAD_STALE + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn reconnect_retries_an_owed_full_load_until_it_succeeds() {
+        let now = Instant::now();
+        let view = View::Contacts;
+        let mut l = Ledger::default();
+        let states = [st("ContactCard", "A", "s1")];
+        load(&mut l, view, "ann", &states, true);
+        assert!(l.begin(view, now));
+        assert!(l.settle(view, "ann", true, &Outcome::Full, now).full);
+        let failed = l.begin_load(view);
+        l.load_failed(view, "ann", failed);
+        l.finish(view);
+        assert!(l.catch_up_steps(view, "ann").is_none());
+        assert!(l.begin(view, now));
+        assert!(l.settle(view, "ann", true, &Outcome::Full, now).full);
+        load(&mut l, view, "ann", &states, false);
+        l.finish(view);
+        assert!(l.begin(view, now));
+        assert!(l.settle(view, "ann", true, &Outcome::Full, now).full);
+        load(&mut l, view, "ann", &states, true);
+        l.finish(view);
+        let landed = l.full_succeeded[&view];
+        assert_eq!(l.catch_up_steps(view, "ann").unwrap(), states);
+        assert!(l.begin(view, landed));
+        let later = landed + FULL_INTERVAL;
+        assert_eq!(l.settle(view, "ann", true, &Outcome::Full, landed).wake, Some(later));
+        assert!(!l.health(view, "ann").ok());
+        assert!(l.catch_up_steps(view, "ann").is_none());
+        assert_eq!(l.owed_wakes(landed), (vec![], Some(later)));
+        assert!(l.begin(view, landed));
+        assert_eq!(l.settle(view, "ann", true, &Outcome::Full, landed).wake, Some(later));
+        assert_eq!(l.owed_wakes(later), (vec![view], None));
+        assert!(l.begin(view, later));
+        assert!(l.settle(view, "ann", true, &Outcome::Full, later).full);
+        assert!(!l.begin(view, later));
+        assert_eq!(l.owed_wakes(later), (vec![], None));
+        load(&mut l, view, "ann", &states, true);
+        assert!(l.health(view, "ann").ok());
     }
 
     #[test]

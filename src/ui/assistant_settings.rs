@@ -31,7 +31,8 @@ impl Check {
         }
     }
 
-    pub fn run(self, form: &mut Settings, cancel: &Cancel, progress: &mut dyn FnMut(String)) -> (String, bool) {
+    pub fn run(self, form: &mut Settings, cancel: &Cancel, progress: &mut dyn FnMut(String),
+        approval: Option<&mut dyn FnMut(&std::path::Path) -> bool>) -> (String, bool) {
         let valid = match self {
             Self::Connection(Kind::OpenAi) => validate_url("OpenAI-compatible", &form.openai_base_url),
             Self::Connection(Kind::Claude) => Ok(()),
@@ -45,7 +46,7 @@ impl Check {
                 form.default_provider = kind;
                 form.hidden_models.clear();
                 if kind == Kind::Claude {
-                    config::test_connection_progress(form, kind, cancel, progress)
+                    config::test_connection_progress(form, kind, cancel, progress, approval)
                 } else {
                     config::test_connection(form, kind, cancel)
                 }
@@ -83,7 +84,7 @@ fn validate_url(service: &str, base: &str) -> Result<(), String> {
     if !valid {
         return Err(format!("Enter an HTTP or HTTPS API address for {service} without credentials, a query or a fragment."));
     }
-    Ok(())
+    crate::assistant::http::check_url(base).map(|_| ()).map_err(|error| format!("{service} API address. {}", error.message))
 }
 
 pub fn edit(form: &mut Settings, key: &str, value: Value) -> bool {
@@ -216,13 +217,13 @@ mod tests {
         ]);
         let mut form = Settings { openai_base_url: server.base.clone(), openai_model: "unsaved".into(), ..Settings::default() };
         let button = Check::Connection(Kind::OpenAi);
-        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}), ("Works (unsaved said: OK).".into(), true));
-        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}), ("401: bad key".into(), false));
+        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}, None), ("Works (unsaved said: OK).".into(), true));
+        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}, None), ("401: bad key".into(), false));
         let cancel = Cancel::new().with_timeout(Duration::from_millis(250));
-        assert!(button.run(&mut form, &cancel, &mut |_| {}).0.contains("timed out"));
+        assert!(button.run(&mut form, &cancel, &mut |_| {}, None).0.contains("timed out"));
         assert_eq!(server.requests().len(), 3);
         form.openai_base_url = "https://provider.invalid/v1".into();
-        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}).0, "Provider tests require a loopback address.");
+        assert_eq!(button.run(&mut form, &Cancel::new(), &mut |_| {}, None).0, "Provider tests require a loopback address.");
     }
 
     #[test]
@@ -254,7 +255,7 @@ mod tests {
         s.anthropic_base_url = format!("{}/v1", server.base);
         s.set_key(Kind::Anthropic, "temporary-model-list-key");
         s.instructions = "This edit has not been saved.".into();
-        assert_eq!(Check::Models.run(&mut s, &Cancel::new(), &mut |_| {}), ("1 models.".into(), true));
+        assert_eq!(Check::Models.run(&mut s, &Cancel::new(), &mut |_| {}, None), ("1 models.".into(), true));
         s.save_model_menu().unwrap();
         let saved = Settings::load();
         assert_eq!(saved.anthropic_model_list[0].id, "claude-preview");

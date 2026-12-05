@@ -90,7 +90,7 @@ impl Shell {
         self.desk.note("window closed to the tray");
         // an inert tray (a test run) has no icon to bring the window back: it stays shown and
         // only records the close
-        if !self.desk.inert { cx.hide_window(); }
+        if !self.desk.inert { self.rx.cards.clear_read_visibility(); cx.hide_window(); }
     }
 
     /// Shows the window and brings it forward (never a test's background window).
@@ -781,7 +781,7 @@ impl Shell {
             ("tray", "quit") if self.demo => { self.tray_command(cx, desk::QUIT); "ok".into() }
             ("window", "close") => { self.close_window(cx); "ok".into() }
             // minimized and back (never activated: a background window stays one)
-            ("window", "minimize") => { cx.minimize(); format!("ok minimized={:?}", cx.window().is_minimized()) }
+            ("window", "minimize") => { self.rx.cards.clear_read_visibility(); cx.minimize(); format!("ok minimized={:?}", cx.window().is_minimized()) }
             ("window", "restore") => { if cx.window().is_minimized() == Some(true) { cx.restore(); } cx.request_redraw_all(); format!("ok minimized={:?}", cx.window().is_minimized()) }
             // what a click into a page does (the host's ChildFocus), without taking the keyboard
             ("web-focus", "on" | "off") => { self.child_focus(cx, rest == "on"); "ok".into() }

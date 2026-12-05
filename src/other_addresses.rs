@@ -2,7 +2,7 @@
 use serde_json::{json, Map, Value};
 
 pub const KEY: &str = "myOtherAddresses";
-const MAX_ADDRESSES: usize = 20;
+pub(crate) const MAX_ADDRESSES: usize = 20;
 
 fn plain_address(input: &str) -> Option<String> {
     let address = input.trim();
@@ -16,18 +16,32 @@ fn plain_address(input: &str) -> Option<String> {
 pub fn checked(value: &Value) -> Option<Value> {
     if value.is_null() { return Some(Value::Null); }
     let entries = value.as_array()?;
-    if entries.len() > MAX_ADDRESSES { return None; }
     let mut list = Vec::new();
     for v in entries {
         let address = plain_address(v.as_str()?)?;
+        if !list.contains(&address) { list.push(address); }
+    }
+    list.truncate(MAX_ADDRESSES);
+    Some(if list.is_empty() { Value::Null } else { json!(list) })
+}
+
+/// Normalize each synced entry independently. One malformed address cannot hide the others.
+pub(crate) fn checked_synced(value: &Value) -> Option<Value> {
+    if value.is_null() { return Some(Value::Null); }
+    let mut list = Vec::new();
+    for address in value.as_array()?.iter().filter_map(|v| plain_address(v.as_str()?)) {
         if !list.contains(&address) { list.push(address); }
     }
     Some(if list.is_empty() { Value::Null } else { json!(list) })
 }
 
 pub fn from_prefs(prefs: &Map<String, Value>, login: &str) -> Vec<String> {
-    crate::settings::login_list(prefs.get(KEY), login).and_then(checked)
+    crate::settings::login_list(prefs.get(KEY), login).and_then(checked_synced)
         .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+pub(crate) fn login_for_message<'a>(row: &'a str, active: &'a str) -> &'a str {
+    crate::unified::parse_row(row).map(|(login, _, _)| login).unwrap_or(active)
 }
 
 pub fn for_login(login: &str) -> Vec<String> {
@@ -42,7 +56,7 @@ pub fn edit(login: &str, input: &str, add: bool) -> Result<(), String> {
         let mut list = from_prefs(&s.prefs, login);
         if add {
             if list.contains(&address) { return Err("That address is already in the list.".into()); }
-            if list.len() == MAX_ADDRESSES { return Err(format!("You can save up to {MAX_ADDRESSES} other addresses.")); }
+            if list.len() >= MAX_ADDRESSES { return Err(format!("You can save up to {MAX_ADDRESSES} other addresses.")); }
             list.push(address);
         } else {
             list.retain(|entry| entry != &address);

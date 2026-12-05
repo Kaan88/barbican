@@ -401,17 +401,9 @@ mod row_source_tests {
     #[test]
     #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
     fn live_cross_account_writes() {
-        const URL: &str = "http://127.0.0.1:18090";
         let connect = |user: &str, var: &str| -> Arc<jmap::Client> {
             let pw = std::env::var(var).expect("the loopback test password");
-            let mut c = jmap::Client::connect(URL, user, &pw, "").expect("loopback sign-in");
-            for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-                // the server advertises itself by name (http://localhost:18090, or https://localhost when it was
-                // started without its public URL): connect only to the loopback listener
-                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/").or_else(|| u.strip_prefix("https://localhost/"))) { c.session[key] = json!(format!("{URL}/{path}")); }
-            }
-            c.set_live_session(c.session.clone());
-            Arc::new(c)
+            Arc::new(crate::live_stalwart::connect(user, &pw))
         };
         let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
         let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
@@ -767,8 +759,7 @@ impl Shell {
             let Some(items) = self.message_menu_items(std::slice::from_ref(&id), true) else { return };
             // the message menu as a cascade (Tag and Copy to account open beside their rows)
             self.mlist.set_ctx(Some(id.clone()));
-            self.rx.menu_for = vec![id];
-            self.rx.menu_expand = true;
+            self.set_menu_targets(vec![id], true);
             self.menu = Some(super::winmenu::WinMenu::tree(items, at, 240.0, cx.high_contrast()));
         } else if action == Tag {
             self.tag_menu_ids(cx, vec![id], true, at);

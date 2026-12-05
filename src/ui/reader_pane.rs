@@ -63,6 +63,8 @@ impl OpenGuard {
 
     pub fn current(&self) -> Option<&str> { self.current.as_deref() }
 
+    pub fn revision(&self) -> u64 { self.seq }
+
     /// Whether `id` is the message open.
     pub fn is_open(&self, id: &str) -> bool { self.current.as_deref() == Some(id) }
 }
@@ -945,6 +947,24 @@ impl Reader {
         let &(_, top, head, _) = self.geo.cards.iter().find(|(c, ..)| *c == i)?;
         let oy = self.scroll.offset().1 as f32;
         Some((self.geo.view.y + top - oy, self.geo.view.y + head - oy))
+    }
+
+    /// Unread messages whose expanded card has loaded and intersects the current viewport.
+    pub fn visible_unread_cards(&self) -> impl Iterator<Item = &str> {
+        let start = self.scroll.offset().1 as f32;
+        let end = start + self.geo.view.h;
+        self.geo.cards.iter().filter_map(move |&(i, top, _, bottom)| {
+            let conv = self.conv.as_ref()?;
+            let card = conv.cards.get(i)?;
+            if self.geo.view.w <= 0.0 || end <= start || bottom <= start || top >= end
+                || !card.unread || card.draft || !conv.is_open(i) || conv.is_folded(i) || self.frac(i) <= 0.0
+            {
+                return None;
+            }
+            let ready = if i == conv.main { self.is_ready() && self.guard.is_open(&card.id) }
+                else { self.cards.get(&card.id).is_some_and(|body| body.state == Shown::Ready) };
+            ready.then_some(card.id.as_str())
+        })
     }
 
     /// Holds card `i` where it is in the view now: its header stays put while it opens or closes
@@ -2398,6 +2418,40 @@ mod tests {
         assert_eq!(rd.shown, Shown::Empty);
         rd.clear(3);
         assert_eq!(rd.shown, Shown::Many(3));
+    }
+
+    #[test]
+    fn only_loaded_expanded_cards_intersecting_the_viewport_can_be_marked_read() {
+        let mut rd = Reader::new();
+        let cards = (0..6).map(|i| tv::Card {
+            id: i.to_string(), received: i.to_string(), unread: true, ..Default::default()
+        }).collect();
+        rd.conv = Some(tv::Conv::new(cards, "5"));
+        rd.guard.begin("5");
+        rd.shown = Shown::Ready;
+        for i in 0..5 {
+            let mut body = CardBody::loading(Head::default());
+            body.state = Shown::Ready;
+            rd.cards.insert(i.to_string(), body);
+        }
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 100.0);
+        rd.scroll.set_view((350.0, 100.0));
+        rd.scroll.set_content((350.0, 600.0));
+        rd.geo.cards = (0..6).map(|i| {
+            let top = i as f32 * 100.0;
+            (i, top, top + 20.0, top + 100.0)
+        }).collect();
+
+        assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["0"]);
+        rd.scroll.set_offset((0.0, 150.0));
+        assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["1", "2"], "the visible body counts after its header scrolls out");
+        rd.conv.as_mut().unwrap().open_quiet(1, false);
+        rd.cards.get_mut("2").unwrap().state = Shown::Loading;
+        assert!(rd.visible_unread_cards().next().is_none());
+        rd.scroll.set_offset((0.0, 500.0));
+        assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["5"], "the main message obeys the same viewport rule");
+        rd.conv.as_mut().unwrap().open_quiet(5, false);
+        assert!(rd.visible_unread_cards().next().is_none());
     }
 
     #[test]

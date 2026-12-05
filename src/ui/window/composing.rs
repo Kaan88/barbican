@@ -242,14 +242,15 @@ impl Shell {
         if self.composer.is_some() { return Err("Close or park the current composer first.".into()); }
         let p = &args["_prepared"];
         let Session::Live { client, .. } = &self.session else { return Err("The sending account is no longer connected.".into()); };
-        if p["login"] != client.login_key() || p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
+        let login = p["login"].as_str().unwrap_or_default();
+        if login != client.login_key() || p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
         let kind = if args["replyTo"].is_object() {
             if args["replyAll"] == true { ComposeKind::ReplyAll } else { ComposeKind::Reply }
         } else if args["forward"].is_object() { ComposeKind::Forward }
         else { ComposeKind::New };
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
-        let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), &self.rec_account());
+        let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login);
         let mut origins: Vec<_> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
         origins.extend(self.ai_current_origins());
         compose::assistant_origins(origins);
@@ -327,7 +328,9 @@ impl Shell {
     pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value) {
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
-        let o = compose::start_for_login(kind.compose(), Some(m), &me, &crate::identity_addresses(), &self.rec_account());
+        let active = self.rec_account();
+        let login = crate::other_addresses::login_for_message(id, &active);
+        let o = compose::start_for_login(kind.compose(), Some(m), &me, &crate::identity_addresses(), login);
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
         // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane

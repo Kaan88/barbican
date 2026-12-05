@@ -844,6 +844,11 @@ impl Client {
 
     pub fn session_snapshot(&self) -> Value { self.live.read().unwrap_or_else(|e| e.into_inner()).clone() }
 
+    pub fn cached_account_supports(&self, cap: &str, account: &str) -> bool {
+        let session = self.live.read().unwrap_or_else(|e| e.into_inner());
+        account_supports(&session, cap, account)
+    }
+
     /// Tests: the session resource as the server would have sent it.
     #[cfg(test)]
     pub fn set_live_session(&self, s: Value) { *self.live.write().unwrap_or_else(|e| e.into_inner()) = s; }
@@ -2708,8 +2713,7 @@ impl Client {
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?.clone();
         let sent = roles.get("sent").ok_or("No Sent folder.")?.clone();
-        let mut email = self.build_email(o, &ident, &drafts, true)?;
-        email["subject"] = json!(crate::classification::send_subject(&o.subject, o.classification));
+        let email = self.build_email(o, &ident, &drafts, true)?;
         let rcpts: Vec<String> = parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect();
         // HOLDFOR: a scheduled time (Schedule send), else the undo-send delay (RFC 4865 FUTURERELEASE)
         let max = self.max_delayed_send();
@@ -3246,7 +3250,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         "mailboxIds": { mailbox: true },
         "keywords": kw,
         "from": [from.clone()],
-        "to": addrs(&o.to), "subject": if draft { o.subject.clone() } else { crate::classification::send_subject(&o.subject, o.classification) },
+        "to": addrs(&o.to), "subject": o.subject,
     });
     if !o.cc.trim().is_empty() { email["cc"] = json!(addrs(&o.cc)); }
     if !o.bcc.trim().is_empty() { email["bcc"] = json!(addrs(&o.bcc)); }
@@ -3267,7 +3271,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
     // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
     match o.priority { 1.. => { email["header:X-Priority:asText"] = json!("1 (Highest)"); email["header:Importance:asText"] = json!("high"); } ..=-1 => { email["header:X-Priority:asText"] = json!("5 (Lowest)"); email["header:Importance:asText"] = json!("low"); } 0 => {} }
-    if let Some(label) = o.classification { label.write(&mut email, &o.subject, draft); }
+    if let Some(label) = o.classification { label.write(&mut email); }
     let mut values = json!({"t": {"value": o.text}});
     let text_part = json!({"partId": "t", "type": "text/plain"});
     let body = if let Some(html) = &o.html {
@@ -3878,6 +3882,67 @@ mod tests {
             ]}, tag])),
             "Identity/get" => Some(json!([method, {"list": [{"id": "identity", "email": "ann@example.test"}]}, tag])),
             _ => None,
+        }
+    }
+
+    fn submitted_email(o: &Outgoing) -> Value {
+        let created = Arc::new(Mutex::new(Value::Null));
+        let capture = created.clone();
+        let c = Client::fake("https://submitted-subject.example.test", "a", &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            Ok(vec![match method {
+                "Email/set" => {
+                    *capture.lock().unwrap() = args["create"]["d"].clone();
+                    json!([method, {"created":{"d":{"id":"send-copy"}}}, tag])
+                }
+                "Email/get" if tag != "state" => json!([method, {"state":"fresh","list":[
+                    {"id":"send-copy","mailboxIds":{"drafts":true},"keywords":{"$draft":true}}
+                ]}, tag]),
+                "EmailSubmission/set" => json!([method, {"created":{"s":{"id":"submitted"}}}, tag]),
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        c.send_message(o).unwrap();
+        let email = created.lock().unwrap().clone();
+        assert_eq!(email["subject"], o.subject);
+        email
+    }
+
+    #[test]
+    fn sending_new_mail_keeps_the_typed_subject_with_or_without_a_tag() {
+        for subject in ["[Confidential] Project", "  [Strictly confidential] Project  ", "Project without a tag"] {
+            for classification in [None, Some(crate::classification::Label::Confidential)] {
+                let email = submitted_email(&Outgoing { subject: subject.into(), to: "bob@example.test".into(),
+                    classification, ..Default::default() });
+                assert_eq!(email["header:SIO-Label:asText"].is_string(), classification.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn sending_a_reply_preserves_the_composer_subject_and_existing_draft_tag() {
+        let subject = crate::compose::reply_subject("[Confidential] Project");
+        assert_eq!(subject, "Re: [Confidential] Project");
+        let draft = json!({"headers":[{"name":"SIO-Label","value":"marking=CONFIDENTIAL"}]});
+        let email = submitted_email(&Outgoing { subject, to: "bob@example.test".into(),
+            in_reply_to: vec!["project@example.test".into()], classification: crate::classification::Label::from_draft(&draft),
+            ..Default::default() });
+        assert_eq!(email["header:Sensitivity:asText"], "Company-Confidential");
+    }
+
+    #[test]
+    fn sending_a_recovered_forward_preserves_the_composer_subject_and_existing_tag() {
+        let subject = crate::compose::forward_subject("[Strictly confidential] Project");
+        assert_eq!(subject, "Fwd: [Strictly confidential] Project");
+        for rich_origin in [false, true] {
+            let original = Outgoing { subject: subject.clone(), to: "bob@example.test".into(), forwarding: true,
+                rich_compose: Some(rich_origin), classification: Some(crate::classification::Label::StrictlyConfidential),
+                ..Default::default() };
+            let mut recovered = crate::recovery::Entry::from_outgoing("forward", "fixture", "Forward", "", 0, &original).to_outgoing();
+            recovered.operation_scope = None;
+            let email = submitted_email(&recovered);
+            assert_eq!(email["subject"], subject);
+            assert_eq!(email["header:SIO-Label:asText"], "marking=\"STRICTLY CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#dc2626");
         }
     }
 

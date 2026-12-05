@@ -802,12 +802,7 @@ pub fn tools() -> Vec<Tool> {
             parameters: obj(json!({"ids": ids_schema(), "permanent": bool_("Skip the Trash. Cannot be undone.")}), &["ids"]),
             risk: Risk::Confirm,
             describe: Some(describe_delete_messages),
-            details: Some(|a| {
-                let ids = message_ids(a).ok()?;
-                Some(ids.iter().map(|m| format!(
-                    "Message {} · Account {} · Login {}", context::one_line(&m.id), context::one_line(&m.account), context::one_line(&m.login)
-                )).collect::<Vec<_>>().join("\n"))
-            }),
+            details: Some(|a| a["_deleteReview"].as_str().map(str::to_owned)),
             confirm_label: Some(|a| Some(if a["permanent"].as_bool() == Some(true) { "Delete permanently".into() } else { "Move to Trash".into() })),
             run: Some(delete_messages),
             timeout_ms: None,
@@ -1989,36 +1984,54 @@ fn tag_keys(names: &[String], tags: &[TagDef]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-pub(super) fn delete_snapshot(ctx: &Ctx, t: &Target, ids: &[String]) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut snapshot = Vec::with_capacity(ids.len());
+pub(super) struct DeleteReview {
+    pub memberships: Vec<(String, Vec<String>)>,
+    pub lines: Vec<String>,
+}
+
+pub(super) fn delete_review(ctx: &Ctx, t: &Target, ids: &[String], pin_memberships: bool) -> Result<DeleteReview, String> {
+    let mut review = DeleteReview { memberships: Vec::new(), lines: Vec::with_capacity(ids.len()) };
+    let mut properties = vec!["id", "subject", "keywords"];
+    if pin_memberships { properties.push("mailboxIds"); }
     for chunk in ids.chunks(t.client.max_get()) {
-        let rows = t.get(ctx, "Email/get", json!({"ids": chunk, "properties": ["id", "mailboxIds"]}))?;
+        let rows = t.get(ctx, "Email/get", json!({"ids": chunk, "properties": properties}))?;
         for id in chunk {
             let row = rows.iter().find(|row| row["id"] == *id)
                 .ok_or_else(|| gone(MessageRef { id, login: &t.login, account: &t.account }))?;
-            let confirmation = crate::jmap::DeleteConfirmation::new(row, crate::jmap::DeleteReason::Setting)
-                .ok_or("The server did not provide the folders for a message to be deleted.")?;
-            snapshot.push((id.clone(), confirmation.mailboxes().to_vec()));
+            if pin_memberships {
+                let confirmation = crate::jmap::DeleteConfirmation::new(row, crate::jmap::DeleteReason::Setting)
+                    .ok_or("The server did not provide the folders for a message to be deleted.")?;
+                review.memberships.push((id.clone(), confirmation.mailboxes().to_vec()));
+            }
+            let subject = context::one_line(str_arg(row, "subject"));
+            let subject = if subject.is_empty() { "(no subject)" } else { &subject };
+            review.lines.push(format!("{}  {subject}", context::one_line(id)));
         }
     }
-    Ok(snapshot)
+    Ok(review)
 }
 
 fn describe_delete_messages(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let ids = message_ids(a)?;
     let groups = groups(&ids, ctx)?;
-    let heading = if bool_arg(a, "permanent") == Some(true) {
-        let mut targets = Vec::new();
-        for (t, ids) in &groups {
-            targets.push(json!({"target": super::records::pin(t), "messages": delete_snapshot(ctx, t, ids)?}));
+    let permanent = bool_arg(a, "permanent") == Some(true);
+    let mut targets = Vec::new();
+    let mut details = Vec::new();
+    for (t, ids) in &groups {
+        let review = delete_review(ctx, t, ids, permanent)?;
+        let account = format!("{} · Account {} · Login {}",
+            context::one_line(&t.client.username), context::one_line(&t.account), context::one_line(&t.login));
+        details.push(format!("{account}\n{}", review.lines.join("\n")));
+        if permanent {
+            targets.push(json!({"target": super::records::pin(t), "messages": review.memberships}));
         }
-        a["_permanentTargets"] = json!(targets);
-        "PERMANENTLY delete (cannot be undone)"
-    } else {
-        check_messages(ctx, &groups)?;
-        "Move to the Trash:"
-    };
-    Ok(format!("{heading} {}", subjects(&ids, ctx)?))
+    }
+    a["_permanentTargets"] = json!(targets);
+    a["_deleteReview"] = json!(details.join("\n\n"));
+    let noun = if ids.len() == 1 { "message" } else { "messages" };
+    let count = ids.len();
+    Ok(if permanent { format!("Permanently delete {count} {noun}. This cannot be undone.") }
+        else { format!("Move {count} {noun} to the Trash.") })
 }
 
 pub(super) fn approved_deletions(value: &Value) -> Result<Vec<(String, crate::jmap::DeleteConfirmation)>, String> {
@@ -2676,7 +2689,7 @@ mod tests {
         assert_eq!(f.store.email_of("a", "M2"), Value::Null);
         assert_eq!(f.store.emails("a").len(), 2);
         assert_eq!(f.host.asked()[1].confirm_label.as_deref(), Some("Delete permanently"));
-        assert_eq!(f.host.asked()[1].details.as_deref(), Some("Message M2 · Account a · Login l1"));
+        assert_eq!(f.host.asked()[1].details.as_deref(), Some("ann@example.test · Account a · Login l1\nM2  Invoice 42"));
     }
 
     #[test]

@@ -149,8 +149,8 @@ pub fn birthdays_in(cards: &[Value], from: NaiveDate, to: NaiveDate) -> Vec<Occ>
                 let start = date.and_hms_opt(0, 0, 0).unwrap();
                 out.push(Occ {
                     id: format!("bday:{}:{key}:{year}", c["id"].as_str().unwrap_or("")), base: String::new(), rid: None,
-                    title: format!("\u{1F382} {name}{age}"), start, end: start + Duration::days(1), all_day: true,
-                    calendar: BIRTHDAY_CAL.into(), location: String::new(), kind: 2, done: false,
+                    title: calendar::display_text(&format!("\u{1F382} {name}{age}")), start, end: start + Duration::days(1), all_day: true,
+                    calendar: BIRTHDAY_CAL.into(), location: Arc::from(""), kind: 2, done: false,
                 });
             }
         }
@@ -187,9 +187,9 @@ pub struct AgendaRow {
     pub header: String,
     pub today: bool,
     pub id: String,
-    pub title: String,
+    pub title: Arc<str>,
     pub time: String,
-    pub location: String,
+    pub location: Arc<str>,
     pub color: Color,
     /// 0 event, 1 task, 2 read-only (birthday, subscription)
     pub kind: i32,
@@ -202,16 +202,15 @@ pub struct AgendaRow {
 /// subscription calendars' ids.
 pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], subs: &[String], f: &crate::cal_fmt::DateFmt, today: NaiveDate) -> Vec<AgendaRow> {
     let mut rows: Vec<AgendaRow> = vec![];
+    let indices = calendar::day_indices(visible, from, to);
+    let occupied: usize = indices.values().map(Vec::len).sum();
     let mut d = from;
     while d < to {
         let ds = d.and_hms_opt(0, 0, 0).unwrap();
-        let mut day: Vec<&Occ> = visible.iter().filter(|o| {
-            let last = if o.end > o.start { o.end - Duration::seconds(1) } else { o.start };
-            o.start < ds + Duration::days(1) && last >= ds
-        }).collect();
+        let mut day: Vec<&Occ> = indices.get(&d).into_iter().flatten().map(|&i| &visible[i]).collect();
         // all-day first, then by when the item shows on this day
         day.sort_by_key(|o| (if o.all_day || o.start < ds { ds } else { o.start }, !o.all_day, o.title.to_lowercase()));
-        if !day.is_empty() || d == today {
+        if !day.is_empty() || (d == today && occupied < calendar::VIEW_ROWS) {
             let header = if d == today { format!("Today, {}", f.long_day(d)) } else if d == today + Duration::days(1) { format!("Tomorrow, {}", f.long_day(d)) } else { f.long_day(d) };
             let mut first = true;
             if day.is_empty() {
@@ -222,7 +221,7 @@ pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Valu
                     else { Color::from_rgb_u8(0x3b, 0x82, 0xf6) };
                 rows.push(AgendaRow {
                     header: if first { header.clone() } else { String::new() }, today: d == today,
-                    id: o.id.clone(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.to_string(), time: agenda_time(o, d, f.h12), location: o.location.clone(),
+                    id: o.id.clone(), title: if o.kind == 1 { Arc::from(agenda_task_title(&o.title)) } else { o.title.clone() }, time: agenda_time(o, d, f.h12), location: o.location.clone(),
                     color, kind: if o.kind == 1 { 1 } else if o.kind == 2 || subs.contains(&o.calendar) { 2 } else { 0 }, done: o.done, empty: false,
                 });
                 first = false;
@@ -591,14 +590,10 @@ fn parsed_calendar(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
 }
 
 const MAX_IMPORT_ITEMS: usize = 20_000;
-const MAX_IMPORT_RULES: usize = 128;
-const MAX_IMPORT_OVERRIDES: usize = 4096;
 
 /// Reject oversized calendars before cloning parsed data or building the preview.
 pub fn validate_calendar<'a>(items: impl IntoIterator<Item = &'a Value>) -> Result<Vec<&'a Value>, String> {
     let mut out = Vec::new();
-    let mut total_rules = 0;
-    let mut total_overrides = 0;
     for e in items {
         if out.len() == MAX_IMPORT_ITEMS { return Err(format!("The calendar contains more than {MAX_IMPORT_ITEMS} items. Split it into smaller calendars.")); }
         let rules = recurrence::rules(e).iter().chain(e["excludedRecurrenceRules"].as_array().into_iter().flatten());
@@ -608,11 +603,6 @@ pub fn validate_calendar<'a>(items: impl IntoIterator<Item = &'a Value>) -> Resu
             recurrence::SELECTORS.iter().any(|k| r[*k].as_array().is_some_and(|a| a.len() > recurrence::MAX_SELECTOR_ENTRIES))
         }) {
             return Err("A calendar item has too many recurrence rules, selectors or exceptions.".into());
-        }
-        total_rules += count;
-        total_overrides += overrides;
-        if total_rules > MAX_IMPORT_RULES || total_overrides > MAX_IMPORT_OVERRIDES {
-            return Err("The calendar contains too many recurrence rules or exceptions. Split it into smaller calendars.".into());
         }
         out.push(e);
     }
@@ -869,11 +859,15 @@ pub fn url_warning(text: &str) -> &'static str {
 /// changed ones updated (Bulwark refreshICalSubscription). Returns how many were created.
 pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     let url = normalize_feed_url(sub["url"].as_str().unwrap_or("")).ok_or("This isn't a calendar address.")?;
+    let body = fetch_feed(&url)?;
+    refresh_feed_bytes(c, sub, &url, body)
+}
+
+fn refresh_feed_bytes(c: &Client, sub: &Value, url: &str, body: Vec<u8>) -> Result<usize, String> {
     let cal = sub["calendarId"].as_str().unwrap_or("").to_string();
     let (acc, raw) = calendar::server_ref(c, &cal);
-    let body = fetch_feed(&url)?;
     let mut feed = parse_ics(c, body)?;
-    fill_uids(&url, &mut feed);
+    fill_uids(url, &mut feed);
     let ids = c.query_all("CalendarEvent/query", &acc, json!({"filter": {"inCalendar": raw}}))
         .or_else(|_| c.query_all("CalendarEvent/query", &acc, json!({})))?;
     let have: Vec<Value> = c.get_all("CalendarEvent/get", &acc, &ids, None)?.into_iter().filter(|e| e["calendarIds"].get(&raw).is_some()).collect();
@@ -896,17 +890,11 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     }
     if !unlink.is_empty() { failed.extend(c.update("CalendarEvent/set", &acc, unlink)?.1); }
     // still in the feed: take what the feed changed
-    const FEED: [&str; 10] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceRule", "status"];
     let mut changes = vec![];
     for f in &feed {
         let Some(uid) = f["uid"].as_str() else { continue };
         let Some(cur) = have.iter().find(|e| e["uid"] == uid && e["calendarIds"].as_object().is_some_and(|o| o.len() == 1)) else { continue };
-        let clean = sanitize_feed(f, &raw);
-        let mut patch = Map::new();
-        for k in FEED {
-            let (a, b) = (clean.get(k).cloned().unwrap_or(Value::Null), cur.get(k).cloned().unwrap_or(Value::Null));
-            if a != b && !(k == "recurrenceRules" && recurrence::same_rules(&a, &b)) { patch.insert(k.into(), a); }
-        }
+        let patch = feed_patch(f, cur, &raw);
         if !patch.is_empty() { changes.push((cur["id"].as_str().unwrap_or("").to_string(), Value::Object(patch))); }
     }
     if !changes.is_empty() { failed.extend(c.update("CalendarEvent/set", &acc, changes)?.1); }
@@ -920,6 +908,16 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     if made < want { failed.push(err.unwrap_or_else(|| format!("{} events not added", want - made))); }
     if !failed.is_empty() { return Err(refresh_error(&failed)); }
     Ok(made)
+}
+
+fn feed_patch(incoming: &Value, current: &Value, cal: &str) -> Map<String, Value> {
+    const FIELDS: [&str; 10] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceRule", "status"];
+    let clean = sanitize_feed(incoming, cal);
+    FIELDS.into_iter().filter_map(|key| {
+        let (a, b) = (&clean[key], &current[key]);
+        let recurrence = matches!(key, "recurrenceRule" | "recurrenceRules");
+        (a != b && !(recurrence && recurrence::same_rules(a, b))).then(|| (key.into(), a.clone()))
+    }).collect()
 }
 
 const FEED_MAX_BYTES: u64 = 20_000_000;
@@ -1273,6 +1271,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recurring_calendar_feeds_are_limited_per_item() {
+        let overrides = (0..32).map(|i| {
+            let day = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Duration::days(i);
+            (format!("{day}T10:00:00"), json!({"excluded":true}))
+        }).collect::<Map<_, _>>();
+        let events: Vec<_> = (0..160).map(|i| json!({
+            "@type":"Event", "uid":format!("event-{i}"), "start":"2026-12-01T10:00:00",
+            "recurrenceRules":[{"frequency":"daily"}], "recurrenceOverrides":overrides
+        })).collect();
+        let group = json!({"parsed":{"blob":[{"@type":"Group","entries":events}]}});
+        assert_eq!(parsed_calendar(&group, "blob").unwrap(), events);
+    }
+
+    #[test]
+    fn feed_refresh_normalizes_singular_recurrence_rules() {
+        let feed = json!({"start":"2026-12-01T10:00:00", "recurrenceRule":{
+            "frequency":"weekly", "byDay":[{"day":"mo"},{"day":"we"}]
+        }});
+        let mut current = sanitize_feed(&feed, "shared");
+        current["recurrenceRule"] = json!({
+            "@type":"RecurrenceRule","frequency":"weekly","interval":1,"byDay":[{"day":"we"},{"day":"mo"}]
+        });
+        assert!(feed_patch(&feed, &current, "shared").is_empty());
+        current["recurrenceRule"]["interval"] = json!(2);
+        assert_eq!(feed_patch(&feed, &current, "shared")["recurrenceRule"], feed["recurrenceRule"]);
+    }
+
+    #[test]
+    #[ignore = "requires Stalwart on the configured disposable port"]
+    fn live_calendar_feed_refresh_is_read_only_on_the_second_refresh() {
+        let password = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("disposable password");
+        let c = crate::live_stalwart::connect("alice@barbican.test", &password);
+        let acc = c.account_for(crate::calendar::CAL);
+        let tag = format!("feed-default-rule-{}", chrono::Utc::now().timestamp_millis());
+        let reply = c.call(json!([["Calendar/set", {"accountId":acc,"create":{"fixture":{"name":tag}}}, "c"]])).unwrap();
+        let id = reply[0][1]["created"]["fixture"]["id"].as_str().unwrap();
+        struct Cleanup<'a>(&'a Client, &'a str, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.call(json!([["Calendar/set", {"accountId":self.1,"destroy":[self.2],"onDestroyRemoveEvents":true}, "d"]])).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(&c, &acc, id);
+        let url = "https://calendar.example.test/feed.ics";
+        let sub = json!({"calendarId":id,"url":url});
+        let feed = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail//Fixture//EN\r\nBEGIN:VEVENT\r\nUID:{tag}\r\nDTSTAMP:20400501T000000Z\r\nDTSTART:20400507T090000Z\r\nDURATION:PT30M\r\nSUMMARY:Refresh rule fixture\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let state = || c.call(json!([["CalendarEvent/get", {"accountId":acc,"ids":[]}, "state"]])).unwrap()[0][1]["state"].clone();
+        assert_eq!(refresh_feed_bytes(&c, &sub, url, feed.clone().into_bytes()).unwrap(), 1);
+        let before = state();
+        let logfile = std::env::var_os("MDMAIL_JMAP_TRACE").map(std::path::PathBuf::from);
+        let read_trace = || logfile.as_ref().map(|p| std::fs::read_to_string(p).unwrap());
+        let mark = read_trace().as_ref().map_or(0, String::len);
+        let defaults = feed.replace("BYDAY=MO", "BYDAY=MO;RSCALE=GREGORIAN;SKIP=OMIT");
+        assert_eq!(refresh_feed_bytes(&c, &sub, url, defaults.into_bytes()).unwrap(), 0);
+        assert_eq!(state(), before);
+        if let Some(trace) = read_trace() {
+            let second = &trace[mark..];
+            assert!(second.contains("CalendarEvent/query") && !second.contains("CalendarEvent/set") && !second.contains("Email/set"), "{second}");
+        }
+    }
+
+    #[test]
+    fn feed_refresh_compares_by_hour_and_by_minute_in_singular_rules() {
+        let feed = json!({"start":"2026-12-01T10:00:00", "recurrenceRule":{
+            "frequency":"daily", "byHour":[10,11], "byMinute":[5,30]
+        }});
+        let mut current = sanitize_feed(&feed, "shared");
+        current["recurrenceRule"]["byHour"] = json!([11,10]);
+        assert!(feed_patch(&feed, &current, "shared").is_empty());
+        current["recurrenceRule"]["byHour"] = json!([11,12]);
+        assert!(feed_patch(&feed, &current, "shared").contains_key("recurrenceRule"));
+        current["recurrenceRule"]["byHour"] = json!([10,11]);
+        current["recurrenceRule"]["byMinute"] = json!([5,45]);
+        assert!(feed_patch(&feed, &current, "shared").contains_key("recurrenceRule"));
+    }
+
+    #[test]
     fn calendar_complexity_is_checked_after_flattening_and_missing_replies_are_errors() {
         let event = json!({"@type": "Event", "start": "2026-12-01T10:00:00"});
         assert_eq!(validate_calendar(std::iter::repeat_n(&event, 20_000)).unwrap().len(), 20_000);
@@ -1284,9 +1359,6 @@ mod tests {
         let mut too_many_overrides = event.clone();
         too_many_overrides["recurrenceOverrides"] = Value::Object((0..=recurrence::MAX_OVERRIDES).map(|i| (i.to_string(), json!({}))).collect());
         assert!(validate_calendar([&too_many_overrides]).unwrap_err().contains("exceptions"));
-        let mut with_rule = event;
-        with_rule["recurrenceRules"] = json!([{"frequency":"yearly"}]);
-        assert!(validate_calendar(std::iter::repeat_n(&with_rule, MAX_IMPORT_RULES + 1)).unwrap_err().contains("Split"));
         assert!(method_body(&[], "CalendarEvent/parse").unwrap_err().contains("parse result"));
         let empty = Client::fake("https://example.test", "a", &[CAL], |_| Ok(vec![]));
         assert!(import_events(&empty, "target", vec![], true).err().unwrap().contains("no method responses"));
@@ -1610,9 +1682,9 @@ mod tests {
         ];
         let o = birthdays_in(&cards, d("2026-11-01"), d("2026-12-31"));
         assert_eq!(o.len(), 2);
-        assert_eq!(o[0].title, "\u{1F382} Ann Lee (36)");
+        assert_eq!(o[0].title.as_ref(), "\u{1F382} Ann Lee (36)");
         assert_eq!(o[0].id, "bday:c1:b:2026");
-        assert_eq!(o[1].title, "\u{1F382} No Year");
+        assert_eq!(o[1].title.as_ref(), "\u{1F382} No Year");
         let leap = birthdays_in(&cards, d("2027-02-01"), d("2027-03-01"));
         assert_eq!(leap[0].start.date(), d("2027-02-28"));
         assert_eq!(birthday_parts(&json!({"@type": "Timestamp", "utc": "1985-03-04T00:00:00Z"})), Some((3, 4, Some(1985))));
@@ -1678,14 +1750,14 @@ mod tests {
         // and the birthday calendar still reads the same list
         let o = birthdays_in(&a, d("2026-11-01"), d("2026-12-01"));
         assert_eq!(o.len(), 1);
-        assert_eq!(o[0].title, "\u{1F382} Ann Lee (36)");
+        assert_eq!(o[0].title.as_ref(), "\u{1F382} Ann Lee (36)");
         set_people(vec![]);
     }
 
     #[test]
     fn agenda_parts() {
         let mk = |s: &str, e: &str| Occ { id: "x".into(), base: "x".into(), rid: None, title: "t".into(), start: parse_local(s).unwrap(), end: parse_local(e).unwrap(),
-            all_day: false, calendar: "c".into(), location: String::new(), kind: 0, done: false };
+            all_day: false, calendar: "c".into(), location: "".into(), kind: 0, done: false };
         let o = mk("2026-11-16T22:00:00", "2026-11-18T07:30:00");
         assert_eq!(agenda_time(&o, d("2026-11-16"), false), "22:00 – 07:30");
         assert_eq!(agenda_time(&o, d("2026-11-17"), false), "All day");

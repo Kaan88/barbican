@@ -1425,16 +1425,8 @@ mod tests {
     #[test]
     #[ignore = "uses the local Stalwart fixture"]
     fn live_calendar_datasafe_restores_alice_and_bob() {
-        let connect = |user, password| {
-            let mut c = Client::connect("http://localhost:18090", user, password, "").unwrap();
-            let url = reqwest::Url::parse(c.session["apiUrl"].as_str().unwrap()).unwrap();
-            assert_eq!((url.scheme(), url.port()), ("http", Some(18090)));
-            assert!(matches!(url.host_str(), Some("localhost" | "127.0.0.1")));
-            c.base = url.origin().ascii_serialization();
-            c
-        };
-        let alice = std::sync::Arc::new(connect("alice@barbican.test", "alice-pw-1234"));
-        let bob = connect("bob@barbican.test", "bob-pw-1234");
+        let alice = std::sync::Arc::new(crate::live_stalwart::connect("alice@barbican.test", "alice-pw-1234"));
+        let bob = crate::live_stalwart::connect("bob@barbican.test", "bob-pw-1234");
         let account = alice.account_for(calendar::CAL);
         let snapshot = |c: &Client| {
             let all = calendar::fetch_all(c).unwrap();
@@ -1484,7 +1476,7 @@ mod tests {
 
             let data = json!({"start":rid,"title":"Following","timeZone":"Etc/UTC"});
             let source = alice.clone();
-            let lost_create = Client::fake("http://127.0.0.1:18090", &account, &[calendar::CAL], move |calls| {
+            let lost_create = Client::fake(&crate::live_stalwart::url(), &account, &[calendar::CAL], move |calls| {
                 let result = source.request(calls.clone())?;
                 if calls[0][0] == "CalendarEvent/set" && calls[0][1].get("create").is_some()
                     && result[0][1]["created"]["e"]["id"].is_string() {

@@ -5,6 +5,7 @@
 use chrono::{Datelike, Duration, Local, Months, NaiveDate, NaiveDateTime, Offset, TimeZone, Weekday};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 pub const DAYS: [&str; 7] = ["mo", "tu", "we", "th", "fr", "sa", "su"];
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -242,13 +243,28 @@ fn nth_label(n: i64) -> String {
 pub fn same_rules(a: &Value, b: &Value) -> bool {
     let norm = |v: &Value| -> Vec<String> {
         let rules = if v.is_object() { std::slice::from_ref(v) } else { v.as_array().map(Vec::as_slice).unwrap_or_default() };
-        let mut out: Vec<String> = rules.iter().map(|r| {
-            let mut r = Rule::parse(r);
+        let mut out: Vec<String> = rules.iter().map(|raw| {
+            let mut r = Rule::parse(raw);
             r.by_day.sort_by_key(|(d, n)| (d.num_days_from_monday(), *n));
             r.by_month_day.sort();
             r.by_month.sort();
             r.by_set_pos.sort();
-            format!("{:?}", r)
+            let mut extra = serde_json::Map::new();
+            for (key, value) in raw.as_object().into_iter().flatten() {
+                if matches!(key.as_str(), "@type" | "frequency" | "interval" | "count" | "until" | "firstDayOfWeek")
+                    || (SELECTORS.contains(&key.as_str()) && value.as_array().is_none_or(|a| a.len() <= MAX_SELECTOR_ENTRIES))
+                    || value.is_null() || matches!((key.as_str(), value.as_str().map(str::to_ascii_lowercase).as_deref()),
+                        ("rscale", Some("gregorian")) | ("skip", Some("omit"))) { continue; }
+                let mut value = value.clone();
+                if key.starts_with("by") {
+                    if let Some(values) = value.as_array_mut() {
+                        values.sort_by_cached_key(Value::to_string);
+                        if values.is_empty() { continue; }
+                    }
+                }
+                extra.insert(key.clone(), value);
+            }
+            format!("{r:?} {extra:?}")
         }).collect();
         out.sort();
         out
@@ -319,6 +335,10 @@ pub(crate) fn has_exclusion_start(start: NaiveDateTime, rule: &Rule, at: NaiveDa
 }
 
 fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize, seed: bool) -> (Vec<NaiveDateTime>, bool) {
+    bounded_rule_starts(start, r, from, to, max, seed, None)
+}
+
+fn bounded_rule_starts(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize, seed: bool, deadline: Option<Instant>) -> (Vec<NaiveDateTime>, bool) {
     let mut out = Vec::new();
     if start >= to || from >= to || max == 0 { return (out, false); }
     if seed && start >= from { out.push(start); }
@@ -337,7 +357,7 @@ fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: Naive
     };
     let first = if r.count.is_some() { 0 } else { (elapsed / interval - 1).max(0) };
     'outer: for offset in 0..=20_000 {
-        if offset == 20_000 { return (out, true); }
+        if offset == 20_000 || deadline.is_some_and(|end| Instant::now() >= end) { return (out, true); }
         let Some(period) = first.checked_add(offset) else { break };
         let Some(step) = period.checked_mul(interval) else { break };
         let cands: Vec<NaiveDateTime> = match r.freq.as_str() {
@@ -435,6 +455,20 @@ pub fn occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Occ
 }
 
 pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> (Vec<Occurrence>, bool) {
+    collect_occurrences(e, from, to, MAX_STARTS_IN_WINDOW, None, false)
+}
+
+pub(crate) fn occurrences_for_view(e: &Value, from: NaiveDateTime, to: NaiveDateTime, remaining: usize, deadline: Instant) -> (Vec<Occurrence>, bool) {
+    collect_occurrences(e, from, to, remaining.min(MAX_STARTS_IN_WINDOW), Some(deadline), false)
+}
+
+/// Reminder callers need certainty about exclusions, even when inclusion expansion is partial.
+/// Read the complete exception map for the series so older exceptions can't mask current ones.
+pub(crate) fn occurrences_for_reminders(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> (Vec<Occurrence>, bool) {
+    collect_occurrences(e, from, to, MAX_STARTS_IN_WINDOW, None, true)
+}
+
+fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit: usize, deadline: Option<Instant>, reminders: bool) -> (Vec<Occurrence>, bool) {
     let Some(start) = e["start"].as_str().and_then(parse_local) else { return (vec![], false) };
     let dur = event_duration(e);
     let rules = rules(e);
@@ -442,8 +476,9 @@ pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDa
     let mut limited = rules.len() + excluded.len() > MAX_RULES;
     let mut overrides = HashMap::new();
     if let Some(raw) = e["recurrenceOverrides"].as_object() {
-        limited |= raw.len() > MAX_OVERRIDES;
-        for (key, value) in raw.iter().take(MAX_OVERRIDES) {
+        limited |= !reminders && raw.len() > MAX_OVERRIDES;
+        let limit = if reminders { raw.len() } else { MAX_OVERRIDES };
+        for (key, value) in raw.iter().take(limit) {
             if let Some(date) = parse_local(key) { overrides.entry(date).or_insert(value); }
         }
     }
@@ -453,25 +488,42 @@ pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDa
             .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect(), limited);
     }
     let lower = from.checked_sub_signed(dur).unwrap_or(NaiveDateTime::MIN);
-    let mut expand = |rule: &Value, seed| {
-        limited |= SELECTORS.iter().any(|key| rule.get(*key).and_then(Value::as_array).is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
-        let (starts, bounded) = rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW, seed);
-        limited |= bounded;
-        starts
+    let expand = |rule: &Value, seed| {
+        let (starts, bounded) = bounded_rule_starts(start, &Rule::parse(rule), lower, to, limit, seed, deadline);
+        let oversized = SELECTORS.iter().any(|key| rule[*key].as_array().is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
+        (starts, bounded || oversized)
     };
-    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(|rule| expand(rule, true)).collect();
+    let mut starts = BTreeSet::new();
+    for rule in rules.iter().take(MAX_RULES) {
+        let (generated, bounded) = expand(rule, true);
+        starts.extend(generated);
+        limited |= bounded;
+    }
     if rules.is_empty() { starts.insert(start); }
-    let excl: HashSet<_> = excluded.iter().take(MAX_RULES.saturating_sub(rules.len())).flat_map(|rule| expand(rule, false)).collect();
-    starts.retain(|s| !excl.contains(s));
+    let slots = MAX_RULES.saturating_sub(rules.len());
+    let mut exclusions_limited = excluded.len() > slots;
+    let mut excl = HashSet::new();
+    for rule in excluded.iter().take(slots) {
+        let (dates, bounded) = expand(rule, false);
+        excl.extend(dates);
+        exclusions_limited |= bounded;
+    }
+    if reminders && exclusions_limited { return (vec![], true); }
+    limited |= exclusions_limited;
+    if !reminders { starts.retain(|s| !excl.contains(s)); }
     // An override can add an occurrence or move one into the window from a distant date.
     starts.extend(overrides.keys().copied());
     let mut out: Vec<_> = starts.into_iter().filter_map(|rid| {
         let patch = overrides.get(&rid).copied();
-        if patch.is_some_and(|p| p["excluded"] == true) { return None; }
+        if !reminders && patch.is_some_and(|p| p["excluded"] == true) { return None; }
+        // Keep confirmed cancellations in the reminder timeline so an absolute alert for one
+        // cannot be reassigned to the next event. The displayed calendar omits them as usual.
+        let excluded = reminders && patch.is_none() && excl.contains(&rid);
         let s = patch.and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(rid);
         let d = patch.and_then(|p| p["duration"].as_str()).and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(dur).max(Duration::zero());
         let end = s.checked_add_signed(d)?;
-        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)), patch: patch.cloned() })
+        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)),
+            patch: if excluded { Some(json!({"excluded":true})) } else { patch.cloned() } })
     }).collect();
     out.sort_by_key(|o| o.start);
     (out, limited)
@@ -493,6 +545,18 @@ pub(crate) fn exclusions_before(start: NaiveDateTime, rule: &Rule, split: NaiveD
 mod tests {
     use super::*;
     fn dt(s: &str) -> NaiveDateTime { parse_local(s).unwrap() }
+
+    #[test]
+    fn default_recurrence_metadata_does_not_change_editor_or_feed_equality() {
+        let saved = json!({"@type":"RecurrenceRule", "frequency":"monthly", "interval":1,
+            "firstDayOfWeek":"MO", "rscale":"GREGORIAN", "skip":"OMIT", "bySecond":[]});
+        let chosen = json!({"frequency":"monthly"});
+        assert!(same_rules(&saved, &chosen));
+        assert!(same_rules(&json!([saved.clone()]), &chosen));
+        let mut changed = saved;
+        changed["skip"] = json!("forward");
+        assert!(!same_rules(&changed, &chosen));
+    }
 
     #[test]
     fn empty_periods_and_extreme_interval_end_at_the_requested_bound() {

@@ -254,16 +254,23 @@ impl Panel {
         }
     }
 
+    fn begin_navigation(&mut self, user_open_pending: bool) -> bool {
+        if user_open_pending {
+            self.context_changed();
+            return false;
+        }
+        self.run.as_mut().is_some_and(Run::begin_navigation)
+    }
+
     fn context_changed(&mut self) {
-        self.deny_approvals();
+        if !self.run.as_ref().is_some_and(|r| r.navigation == NavigationScope::Navigating) {
+            self.deny_approvals();
+        }
         self.clear_preview();
     }
 
     fn preview_changed(&mut self, previous_reader: Option<&str>, next_reader: Option<&str>) {
-        if previous_reader != next_reader {
-            self.deny_approvals();
-        }
-        self.clear_preview();
+        if previous_reader != next_reader { self.context_changed(); } else { self.clear_preview(); }
     }
 
     fn clear_preview(&mut self) {
@@ -681,7 +688,7 @@ fn panel_shortcut(open: bool, focused: bool) -> Shortcut {
 impl Shell {
     /// Check on the window queue so reader changes queued ahead of us take effect first.
     fn ai_dispatch_navigation(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<Navigation, String> {
-        if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
+        if !self.ai.begin_navigation(self.timers.deadline(Timer::Open).is_some()) { return Ok(Navigation::Deferred); }
         let result = self.ai_navigate(cx, target);
         if let (Ok(()), NavigationTarget::Message(message)) = (&result, target) {
             self.ai.log.sources.track(message.clone());
@@ -1222,7 +1229,7 @@ The project review is on Thursday.".into()),
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
-    } else if prompt == "copy the reviewed messages." || prompt == "delete the reviewed folder." || prompt == "create a masked address." {
+    } else if matches!(prompt.as_str(), "copy the reviewed messages." | "delete the reviewed messages." | "delete the reviewed folder." | "create a masked address.") {
         let (description, name, details, confirm_label) = match prompt.as_str() {
             "copy the reviewed messages." => (
                 "Copy 14 messages to Shared Projects/Archive", "copy_messages",
@@ -1231,9 +1238,15 @@ The project review is on Thursday.".into()),
                     + "\n\nUndo moves the copy to Trash in the destination account."),
                 "Copy messages",
             ),
+            "delete the reviewed messages." => (
+                "Permanently delete 14 messages. This cannot be undone.", "delete_messages",
+                Some("Robin · Account Personal · Login fixture\n".to_owned()
+                    + &(1..=14).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")),
+                "Delete permanently",
+            ),
             "delete the reviewed folder." => (
-                "Remove 2 reviewed messages from Projects, including “Q3 report”. Move only messages with no other folders to Trash, then delete the folder if empty. New mail will keep the folder from being deleted.",
-                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
+                "Remove 2 reviewed messages from Projects. Move only messages with no other folders to Trash, then delete the folder if empty. New mail will keep the folder from being deleted.",
+                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed messages\nreview1  Q3 report\nreview2  Project update".into()), "Delete folder",
             ),
             _ => ("Create an enabled masked address on Robin", "create_masked_address",
                 Some("Website: shop.example\nDescription: Shopping updates".into()), "Create address"),

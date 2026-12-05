@@ -824,7 +824,8 @@ fn from_of(m: &Value) -> String {
 /// each message once (the seen check comes before anything is converted), each credited to the
 /// identity it came from. `ids`: (address, name) of every identity; `login`: other own addresses.
 pub(crate) fn owns_cache_scope(scope: &str, login: &str) -> bool {
-    !login.is_empty() && scope.split_once('\n').is_some_and(|(owner, _)| owner == login)
+    !login.is_empty() && scope.strip_prefix("account:").and_then(|s| s.split_once('\n'))
+        .is_some_and(|(owner, _)| owner == login)
 }
 
 pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String]) -> Vec<Found> {
@@ -839,16 +840,16 @@ pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String]) -
         if seen.contains(&key) { return; }
         let Some(p) = prepared else { return };
         seen.insert(key);
-        seen.insert(format!("bid:{id}"));
+        seen.insert(format!("bid:{account}:{id}"));
         let from = from_of(m);
         if !own.contains(&from.to_lowercase()) { return; }
-        let greet_seen = seen.contains(&format!("p:{id}"));
+        let greet_seen = seen.contains(&format!("p:{account}:{id}"));
         out.push(Found { body: Some(p.clone()), preview: String::new(), sender: sender_for(&from, ids), greet_seen });
     }));
-    crate::listcache::with(|c| c.each_login_row(owner, |m| {
-        let Some(id) = m["id"].as_str() else { return };
-        let key = format!("p:{id}");
-        if seen.contains(&key) || seen.contains(&format!("bid:{id}")) { return; }
+    crate::listcache::with(|c| c.each_login_row(owner, |account, m| {
+        let Some(id) = m["id"].as_str().map(crate::unified::real_id) else { return };
+        let key = format!("p:{account}:{id}");
+        if seen.contains(&key) || seen.contains(&format!("bid:{account}:{id}")) { return; }
         seen.insert(key);
         let from = from_of(m);
         if !own.contains(&from.to_lowercase()) { return; }
@@ -1352,10 +1353,30 @@ mod tests {
     }
 
     #[test]
+    fn preview_and_body_markers_distinguish_accounts_with_the_same_id() {
+        let login = "marker-scope-regression";
+        let primary = crate::login_store::account_scope(login, "primary");
+        let shared = crate::login_store::account_scope(login, "shared");
+        let row = |preview: &str| json!({"id":"duplicate", "preview":preview, "from":[{"email":"mine@example.com"}]});
+        let filter = json!({"inMailbox":"fixture"});
+        let list = crate::listcache::key(&shared, &filter, None, true);
+        crate::listcache::with(|c| c.put(list, crate::jmap::ListPage {emails:vec![row("shared preview")], ..Default::default()}, 0));
+        crate::bodycache::with(|b| {
+            b.put(&primary, "duplicate", row("primary"));
+            b.put_prepared(&primary, "duplicate", std::sync::Arc::new(crate::Prepared { text:"primary body".into(), html:None, remote:false, sanitized:String::new() }));
+        });
+        let from = [("mine@example.com".into(), "Author".into())];
+        let found = collect_cached(login, &from, &[]);
+        assert!(found.iter().any(|f| f.preview == "shared preview"));
+        assert!(found.iter().any(|f| f.body.as_ref().is_some_and(|b| b.text == "primary body") && !f.greet_seen));
+        crate::bodycache::with(|b| b.remove(&primary, "duplicate"));
+    }
+
+    #[test]
     fn cached_mail_is_read_once_and_credited_to_its_identity() {
         let id = format!("smart-test-{}", std::process::id());
-        let scope = "smart-login\nshared-account";
-        let other_scope = "smart-login-other\nshared-account";
+        let scope = "account:smart-login\nshared-account";
+        let other_scope = "account:smart-login-other\nshared-account";
         let m = json!({"id": id, "from": [{"name": "Deniz", "email": "deniz@work.example"}]});
         let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: String::new() });
         crate::bodycache::with(|b| { b.put(scope, &id, m.clone()); b.put_prepared(scope, &id, prepared);

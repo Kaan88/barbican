@@ -177,7 +177,8 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let mut messages: Vec<String> = serde_json::from_value(json!(rows)).map_err(|_| "The server returned invalid message IDs.")?;
     messages.sort_unstable();
     messages.dedup();
-    let messages = mail::delete_snapshot(ctx, &t, &messages)?;
+    let review = mail::delete_review(ctx, &t, &messages, true)?;
+    let messages = review.memberships;
     if messages.iter().any(|(_, memberships)| !memberships.iter().any(|folder| ids.contains(folder))) {
         return Err("A message moved while preparing the approval. Review the folder and ask again.".into());
     }
@@ -186,6 +187,7 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     }
     a["_destroy"] = json!(ids);
     a["_messages"] = json!(messages);
+    a["_messageReview"] = json!(review.lines.join("\n"));
     let count = messages.len();
     let noun = if count == 1 { "message" } else { "messages" };
     Ok(format!("Remove {count} reviewed {noun} from {root}{children}. Move only messages with no other folders to Trash, then delete the folder if empty. New mail will keep the folder from being deleted."))
@@ -200,11 +202,10 @@ fn tree_filter(ids: &[String]) -> Value {
 fn delete_details(a: &Value) -> Option<String> {
     let mut details = format!("Reviewed folders\n{}", a["_folderPaths"].as_array()?.iter()
         .filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
-    let messages = a["_messages"].as_array()?;
+    let messages = a["_messageReview"].as_str()?;
     if !messages.is_empty() {
-        details.push_str("\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\n");
-        details.push_str(&messages.iter().filter_map(|entry| entry[0].as_str()).map(super::super::context::one_line)
-            .collect::<Vec<_>>().join("\n"));
+        details.push_str("\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed messages\n");
+        details.push_str(messages);
     }
     Some(details)
 }
@@ -358,7 +359,7 @@ fn a_later_state_mismatch_keeps_the_earlier_uncertain_folder_undo() {
     let mut undo = Vec::new();
     let mut uncertain = Vec::new();
     for id in ["first", "second"] {
-        let snapshot = mail::delete_snapshot(&ctx, &t, &[id.into()]).unwrap();
+        let snapshot = mail::delete_review(&ctx, &t, &[id.into()], true).unwrap().memberships;
         let snapshot = mail::approved_deletions(&json!(snapshot)).unwrap();
         assert!(trash_reviewed(&t, &snapshot, &paths, "trash", &|_| Ok(()), &mut undo, &mut uncertain).is_err());
         assert_eq!(uncertain.iter().map(mail::MailUndo::id).collect::<Vec<_>>(), ["first"]);

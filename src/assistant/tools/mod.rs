@@ -694,7 +694,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             Wait::TimedOut { .. } => unreachable!("an approval has no deadline"),
             Wait::Died => return Err("The tool worker ended without a result.".into()),
         }
-    } else if !ctx.settings.lookups && risk == Risk::Read {
+    } else if !ctx.settings.lookups && (risk == Risk::Read || (risk == Risk::Ui && ctx.settings.actions == Actions::Off)) {
         return Ok(Outcome::error("Looking things up is switched off in the settings."));
     }
 
@@ -1000,7 +1000,7 @@ mod tests {
             let o = run(&s, &h, "delete_messages", refs());
             assert_eq!(o, fake::with_clean_sources(Outcome::ok("The user skipped this action. Don't do it again unless asked."), &["M1"]));
             let asked = h.asked();
-            assert_eq!(asked[0].description, "Move to the Trash: “Lunch on Thursday”");
+            assert_eq!(asked[0].description, "Move 1 message to the Trash.");
             assert!(asked[0].always && asked[0].danger, "{actions:?}");
             assert_eq!(asked[0].confirm_label.as_deref(), Some("Move to Trash"));
         }
@@ -1008,7 +1008,7 @@ mod tests {
         let s = settings(true, Actions::Auto);
         let h = Arc::new(TestHost::new(false));
         run(&s, &h, "delete_messages", json!({"ids": [fake::message("M1")], "permanent": true}));
-        assert_eq!(h.asked()[0].description, "PERMANENTLY delete (cannot be undone) “Lunch on Thursday”");
+        assert_eq!(h.asked()[0].description, "Permanently delete 1 message. This cannot be undone.");
         assert_eq!(h.asked()[0].confirm_label.as_deref(), Some("Delete permanently"));
         // skipped: nothing was deleted
         assert_eq!(store.emails("a").len(), 3);

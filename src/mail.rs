@@ -88,7 +88,7 @@ struct BoxState {
     collapsed: HashSet<String>,
     /// JMAP account id of `list` (the key of its notification mutes).
     account: String,
-    /// The pin scope of `list` (Client::state_key: server, login and account).
+    /// The pin scope of `list` (Client::account_scope: server, login and account).
     scope: String,
     /// (Client::state_key, Mailbox state) of `list`, for Mailbox/changes.
     state: Option<(String, String)>,
@@ -1342,7 +1342,7 @@ pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
         .map(|(id, _)| mailbox_role(id)).collect()).unwrap_or_default()
 }
 
-/// The conversation cards and automatic read marks share this visibility rule.
+/// Which cards belong in the conversation before the reader lays them out.
 pub fn conversation_visibility(open: &str, thread: &[Value], show_away: bool) -> (Vec<Value>, usize, usize) {
     if show_away { return (thread.to_vec(), 0, 0); }
     let (mut trash, mut junk) = (0, 0);
@@ -1356,14 +1356,6 @@ pub fn conversation_visibility(open: &str, thread: &[Value], show_away: bool) ->
         !away
     }).cloned().collect();
     (shown, trash, junk)
-}
-
-pub fn unread_open_ids<'a>(open: &str, messages: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    messages.into_iter().filter(|m| m["keywords"]["$seen"] != true)
-        .filter_map(|m| m["id"].as_str().map(crate::unified::real_id))
-        .filter(|id| seen.insert(*id))
-        .map(|id| crate::unified::same_source(open, id)).collect()
 }
 
 /// Whether list row `id` is a message of another account than the one on screen: a unified row of
@@ -1762,16 +1754,20 @@ pub fn start_more() -> Option<MoreLoad> {
     })
 }
 
+pub type MorePage = Result<(crate::jmap::ListPage, crate::unified::SourceFailures), String>;
+
 /// Fetch the next page (blocking: a worker thread).
-pub fn fetch_more(c: &Client, m: &MoreLoad) -> Page {
+pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
     if let Some(size) = m.unread_first.filter(|_| m.collapse) {
-        return fetch_unread_conversations(c, &m.filter, size, m.pos + page_size()).map(|(p, _)| p);
+        return fetch_unread_conversations(c, &m.filter, size, m.pos + page_size()).map(|(p, _)| (p, HashMap::new()));
     }
     match &m.unified {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
-        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse, m.filter["allMail"] == true).map(plain),
+        Some(pos) => crate::unified::fetch_partial(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse, m.filter["allMail"] == true)
+            .map(|(page, failures)| (plain(page), failures)),
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
-        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse),
+        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse)
+            .map(|page| (page, HashMap::new())),
     }
 }
 
@@ -1786,14 +1782,18 @@ pub enum MoreLanded {
     Rebuild,
 }
 
-/// The next page landed (UI thread). `ids`: the listed ids afterwards, for their search snippets.
-pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
+/// The next page landed (UI thread). Returns any error to show alongside the rows.
+pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.generation != m.generation { return (MoreLanded::Dropped, vec![]); }
+        if l.generation != m.generation { return (MoreLanded::Dropped, None); }
         l.loading = false;
-        if l.removals != m.removals { return (MoreLanded::Dropped, vec![]); }
-        let Ok(p) = res else { return (MoreLanded::Rebuild, vec![]) };
+        if l.removals != m.removals { return (MoreLanded::Dropped, None); }
+        let (mut p, failures) = match res {
+            Ok(result) => result,
+            Err(error) => return (MoreLanded::Rebuild, Some(error)),
+        };
+        let error = (!failures.is_empty()).then(|| crate::unified::source_errors(&failures));
         *l.by_id.get_mut() = None;
         // a page of another list state: the rows no longer form one snapshot, so the next sync
         // re-queries in full
@@ -1801,6 +1801,12 @@ pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
         let before = l.emails.len();
         let replaced = m.collapse && (m.unified.is_some() || m.unread_first.is_some() || m.filter["__sharedAccount"].is_string());
         let landed = if replaced {
+            if !failures.is_empty() {
+                p.emails.extend(l.emails.iter().filter(|row| {
+                    row["__src"].as_str().is_some_and(|key| failures.contains_key(key))
+                }).cloned());
+                crate::unified::merge_sorted(&mut p.emails);
+            }
             let fresh = p.emails;
             let before = std::mem::replace(&mut l.emails, fresh.clone());
             l.section = fresh.iter().take_while(|row| row["__unreadSection"] == true).count();
@@ -1825,10 +1831,10 @@ pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
             // the page appended after the loaded rows: build only those
             if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
         };
-        l.total = if l.unread_first.is_some() && !m.collapse { p.total + l.section } else { p.total };
+        l.total = if l.unread_first.is_some() && !m.collapse { p.total + l.section }
+            else if error.is_some() { l.total.max(p.total) } else { p.total };
         l.threads.extend(p.threads);
-        let ids = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-        (landed, ids)
+        (landed, error)
     })
 }
 
@@ -1886,7 +1892,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
                 st.cached = None;
                 apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
-                crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
+                crate::bodycache::with(|b| b.on_sync(&c.account_scope(), d.emails.iter(), &d.removed, &d.destroyed_threads));
                 retain_selection(st, &j.loaded);
                 st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
                 release_due(st, j.seq);
@@ -2076,6 +2082,32 @@ pub fn action_ids(ids: &[String]) -> Vec<String> {
     LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
 }
 
+/// The conversation represented by each list target while its menu is open.
+pub fn menu_threads(ids: &[String]) -> HashMap<String, String> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().filter_map(|id| {
+            let (i, None) = l.location(id)? else { return None };
+            let row = &l.emails[i];
+            if !crate::thread_rows::is_conversation(row) { return None; }
+            Some((id.clone(), crate::thread_rows::key(row)?.into()))
+        }).collect()
+    })
+}
+
+/// Resolve a menu's original conversations to their current representatives after a list update.
+pub fn menu_row_ids(ids: &[String], threads: &HashMap<String, String>) -> Vec<String> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().filter_map(|id| match threads.get(id) {
+            None => Some(id.clone()),
+            Some(key) => l.emails.iter().find(|row| {
+                crate::thread_rows::is_conversation(row) && crate::thread_rows::key(row) == Some(key)
+            })?["id"].as_str().map(String::from),
+        }).collect()
+    })
+}
+
 /// The cached members of one list row, for its hover controls.
 pub fn row_action_ids(id: &str) -> Vec<String> {
     LIST.with(|l| {
@@ -2114,7 +2146,7 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
             else { f(m); }
         }
     });
-    crate::bodycache::with(|b| b.patch_local(ids, cache_account, |i| crate::unified::real_id(i).to_string(), &f));
+    crate::bodycache::with(|b| b.patch_local(ids, cache_account, &f));
     crate::CUR_MSG.with(|x| {
         if let Some((m, _)) = x.borrow_mut().as_mut() {
             if let Some(id) = m["__rowId"].as_str().or_else(|| m["id"].as_str()) {
@@ -2128,7 +2160,7 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
 /// selection follow.
 pub fn remove_local(ids: &[String]) {
     let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
-    crate::bodycache::with(|b| b.remove_local(ids, cache_account, |i| crate::unified::real_id(i).to_string()));
+    crate::bodycache::with(|b| b.remove_local(ids, cache_account));
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         l.removals += 1;
@@ -3314,7 +3346,7 @@ mod tests {
         assert_eq!((m.pos(), m.anchor.as_deref()), (2, Some("c")));
         // the page lands after all three rows; the rows built so far take it
         let mut rows = list_rows();
-        let (landed, _) = more_loaded(&m, Ok(crate::jmap::ListPage { emails: vec![day("d", "Dan"), day("e", "Eve")], total: 4, ..Default::default() }));
+        let (landed, _) = more_loaded(&m, Ok((crate::jmap::ListPage { emails: vec![day("d", "Dan"), day("e", "Eve")], total: 4, ..Default::default() }, HashMap::new())));
         assert_eq!(landed, MoreLanded::Append(3));
         assert!(append_rows(&mut rows, 3));
         assert_eq!(rows.len(), 5);
@@ -3807,6 +3839,80 @@ mod tests {
 
     fn test_client() -> Client { Client::fake("https://mail.example.test", "a", &[], |_| Ok(vec![])) }
 
+    #[test]
+    fn paging_collapsed_all_inboxes_keeps_rows_for_a_login_rejected_during_discovery() {
+        let row = |source, id| json!({"__src":source,"id":id,"__threadMembers":[]});
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = list_state(vec![row("a", "first"), row("b", "other")]);
+            l.filter = json!({"unified":true});
+            l.collapse = true;
+            l.total = 5;
+        });
+        let load = start_more().unwrap();
+        let page = crate::jmap::ListPage { emails: vec![row("a", "first"), row("a", "second")], total: 2, ..Default::default() };
+        let (sources, failures) = crate::unified::discover_sources(vec!["a".into(), "b".into()],
+            |login| (login == "a").then(|| Arc::new(test_client())), |login| format!("Account {login}"));
+        assert_eq!(sources.len(), 1);
+        let (landed, error) = more_loaded(&load, Ok((page, failures)));
+        assert_eq!(landed, MoreLanded::Rebuild);
+        assert_eq!(error.as_deref(), Some("Account b: Could not connect to this account."));
+        assert!(has_email("other"));
+        assert!(has_email("second"));
+        assert_eq!(start_more().unwrap().unified.unwrap()["b"], 1);
+    }
+
+    #[test]
+    fn a_list_menu_follows_the_conversation_when_push_changes_its_representative() {
+        let row = |id| json!({"id":id,"threadId":"same"});
+        let mut original = row("original");
+        crate::thread_rows::attach(&mut original, vec![row("older")], "");
+        LIST.with(|l| *l.borrow_mut() = list_state(vec![original]));
+        let ids = ["original".to_string()];
+        let threads = menu_threads(&ids);
+
+        let mut current = row("newest");
+        crate::thread_rows::attach(&mut current, vec![row("original"), row("older")], "");
+        LIST.with(|l| *l.borrow_mut() = list_state(vec![current]));
+        assert_eq!(action_ids(&menu_row_ids(&ids, &threads)), ["newest", "original", "older"]);
+        LIST.with(|l| *l.borrow_mut() = list_state(vec![row("unrelated")]));
+        assert!(menu_row_ids(&ids, &threads).is_empty());
+    }
+
+    #[test]
+    fn local_mail_actions_update_and_evict_the_cached_body_and_thread() {
+        let id = "review-message";
+        let thread = "review-thread";
+        let message = json!({"id": id, "threadId": thread, "keywords": {}});
+        let c = Client::fake("https://mail.example.test", "cache-review", &[], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|call| match call[0].as_str() {
+                Some("Email/get") => json!(["Email/get", {"list":[message]}, call[2]]),
+                Some("Thread/get") => json!(["Thread/get", {"list":[{"id":thread,"emailIds":[id]}]}, call[2]]),
+                _ => panic!("unexpected request: {call}"),
+            }).collect())
+        });
+        let scope = c.account_scope();
+        BOXES.with(|b| b.borrow_mut().scope = scope.clone());
+        let (_, rows) = crate::msgload::fetch(&c, id, None, true, false).unwrap();
+        assert_eq!(rows.unwrap()[0]["id"], id);
+        let ids = [id.to_string()];
+        patch_local(&ids, |m| {
+            m["keywords"]["$flagged"] = json!(true);
+            m["keywords"]["$label:red"] = json!(true);
+        });
+        crate::bodycache::with(|b| {
+            let body = b.get(&scope, id).unwrap();
+            let rows = b.thread(&scope, thread).unwrap();
+            assert_eq!(body["keywords"], json!({"$flagged":true, "$label:red":true}));
+            assert_eq!(rows[0]["keywords"], body["keywords"]);
+        });
+        remove_local(&ids);
+        crate::bodycache::with(|b| {
+            assert!(b.get(&scope, id).is_none());
+            assert!(b.thread(&scope, thread).is_none());
+        });
+    }
+
     fn lpage(ids: &[&str]) -> crate::jmap::ListPage {
         crate::jmap::ListPage { emails: ids.iter().map(|i| msg(i, "Alice", "2024-06-15T12:00:00Z")).collect(), total: 10, ..Default::default() }
     }
@@ -4010,7 +4116,7 @@ mod tests {
         let c = test_client();
         let g = cached_list(&["a", "b", "c"]);
         let m = start_more().expect("a next page");
-        let (landed, _) = more_loaded(&m, Ok(lpage(&["d", "e"])));
+        let (landed, _) = more_loaded(&m, Ok((lpage(&["d", "e"]), HashMap::new())));
         assert_eq!(landed, if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(3) });
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
         assert_eq!(shown_ids().len(), 5);

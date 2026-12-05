@@ -236,6 +236,7 @@ fn edit_name(raw: &Value, old: Option<&Form>, form: &Form) -> Value {
         name.insert("@type".into(), json!("Name"));
         name.insert("isOrdered".into(), json!(true));
     }
+    name.remove("sortAs");
     name.insert("components".into(), json!(components));
     put(&mut name, "full", if full.is_empty() { Value::Null } else { json!(full) });
     Value::Object(name)
@@ -247,14 +248,17 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let values = [&field.a, &field.b, &field.c, &field.d, &field.e];
     let before = [&old.a, &old.b, &old.c, &old.d, &old.e];
     let mut parts = address.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
+    let has_street = !crate::vcard::address_parts(&Value::Object(address.clone())).0.trim().is_empty();
     let full_only = !old.a.trim().is_empty() && before[1..].iter().all(|v| v.is_empty())
         && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
         && !parts.iter().any(|p| p["kind"] == "name")
         && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()));
     let mut structured = false;
+    let mut edited = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
         if value == old.trim() || (full_only && key == "street" && value.is_empty()) { continue; }
+        edited = true;
         let kind = if key == "street" { "name" } else { key };
         let kinds = std::slice::from_ref(&kind);
         if address.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
@@ -270,17 +274,14 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
     if structured {
-        if full_only {
-            let street = field.a.trim();
-            if street.is_empty() || street == old.a.trim() {
-                parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
-            } else {
-                for key in ["full", "fullAddress"] {
-                    if address.get(key).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()) { address.remove(key); }
-                }
-            }
+        if full_only && (field.a.trim().is_empty() || field.a.trim() == old.a.trim()) {
+            parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
         }
         address.insert("components".into(), json!(parts));
+    }
+    if edited && (has_street || full_only || !field.a.trim().is_empty()) {
+        address.remove("full");
+        address.remove("fullAddress");
     }
 }
 
@@ -470,7 +471,7 @@ fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<
             return Err(CONTACT_CHANGED.into());
         }
         #[cfg(test)]
-        if c.base == "http://127.0.0.1:18090" && std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() {
+        if std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() && c.base == crate::live_stalwart::url() {
             let shapes: Vec<_> = patch.iter().map(|(path, value)| (path, if value.is_array() { "array" } else { "value" })).collect();
             eprintln!("ContactCard/set with ifInState, properties {shapes:?}");
         }
@@ -577,7 +578,9 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
         let (st, loc, reg, pc, co) = crate::vcard::address_detail_parts(&a);
         let city = [pc.as_str(), loc.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let mut text = [st.as_str(), city.as_str(), reg.as_str(), co.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
-        if text.is_empty() { text = a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or("").to_string(); }
+        if st.trim().is_empty() {
+            if let Some(full) = crate::vcard::formatted_address(&a) { text = full.to_owned(); }
+        }
         v.push(line("ADDRESS", &lab(&a, "Address"), &text, "", ""));
     }
     for (_, u) in entries(c, "links") { v.push(line("WEB", &lab(&u, "Website"), u["uri"].as_str().unwrap_or(""), "url", "")); }
@@ -1249,6 +1252,55 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_structured_address_discards_both_old_formatted_values() {
+        let original = json!({"addresses":{"postal":{
+            "street":"Old Road","locality":"Paris","full":"Old Road, Paris",
+            "fullAddress":"Old Road, Paris","label":"Home"
+        }}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.iter_mut().find(|f| f.section == "address").unwrap().a = "New Road".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(Value::Object(patch), json!({
+            "addresses/postal/street":"New Road","addresses/postal/full":null,"addresses/postal/fullAddress":null
+        }));
+    }
+
+    #[test]
+    fn details_and_vcard_keep_formatted_street_with_structured_city() {
+        let contact = json!({"addresses":{"a":{"full":"18 Old Road, Paris", "locality":"Paris"}}});
+        let rows = detail_lines(&contact, chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap());
+        assert_eq!(rows.iter().find(|r| r.section == "ADDRESS").unwrap().value, "18 Old Road, Paris");
+        let card = crate::vcard::generate(&[contact]);
+        assert!(card.contains("18 Old Road\\, Paris;Paris"), "{card}");
+    }
+
+    #[test]
+    fn editing_locality_keeps_the_only_copy_of_the_street_in_full() {
+        let original = json!({"addresses":{"postal":{
+            "locality":"Paris","full":"14 Old Road, Paris","fullAddress":"14 Old Road, Paris"
+        }}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.iter_mut().find(|f| f.section == "address").unwrap().b = "Lyon".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(Value::Object(patch), json!({"addresses/postal/locality":"Lyon"}));
+    }
+
+    #[test]
+    fn renaming_a_contact_clears_the_old_sort_as() {
+        let original = json!({"name":{"full":"Ada Example","components":[
+            {"kind":"given","value":"Ada"},{"kind":"surname","value":"Example"}
+        ],"sortAs":{"surname":"Example"}}});
+        let (mut form, fields) = editor_of(Some(&original));
+        form.surname = "Updated".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(patch["name/full"], "Ada Updated");
+        assert_eq!(patch.get("name/sortAs"), Some(&Value::Null));
+    }
+
+    #[test]
     fn structured_edits_keep_original_components_and_patch_only_edited_properties() {
         let original = json!({
             "name":{"full":"Lovelace, Ada","isOrdered":true,"sortAs":{"surname":"Lovelace"},"components":[
@@ -1279,6 +1331,7 @@ mod tests {
             "addresses/a/components": addresses,
             "name/components": name,
             "name/full": "Lovelace, Augusta",
+            "name/sortAs": null,
             "phones/p~11/number": "5550101"
         }));
     }

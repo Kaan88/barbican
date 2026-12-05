@@ -210,7 +210,7 @@ mod tests {
         cp.birthdays = false;
         let from = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
         let occ = crate::calendar::expand(&d.events, &[], &cp, from, from + Duration::days(7));
-        let titles: Vec<&str> = occ.iter().map(|o| o.title.as_str()).collect();
+        let titles: Vec<&str> = occ.iter().map(|o| o.title.as_ref()).collect();
         assert_eq!(titles.iter().filter(|t| **t == "Standup").count(), 4, "Monday's series and the three others: {titles:?}");
         assert!(titles.contains(&"Q3 planning") && titles.contains(&"Lunch with Ivo"));
         assert!(occ.iter().all(|o| o.kind == 0), "tasks stay off the grid when the setting says so");
