@@ -80,6 +80,7 @@ pub struct ImportDlg {
     pub target: usize,
     /// "2 events in this file have their own reminders." (empty: none has).
     alerts: String,
+    preview_limited: bool,
     pub keep_alerts: bool,
     pub busy: bool,
     pub checking: bool,
@@ -129,14 +130,23 @@ fn checked_address(raw: &str) -> Result<String, String> {
     Ok(url)
 }
 
+fn import_preview_limited(events: &[Value]) -> bool {
+    let from = events.iter().filter_map(|e| e["start"].as_str().and_then(crate::recurrence::parse_local))
+        .map(|dt| dt.date()).min();
+    let Some(from) = from else { return false; };
+    let Some(to) = from.checked_add_days(chrono::Days::new(42)) else { return false; };
+    crate::calendar::expand_with_limit(events, &[], &crate::calendar::cal_prefs(), from, to).1
+}
+
 impl ImportDlg {
     /// `targets`: the writable event calendars, the one to preselect first.
     pub fn new(file: &str, events: Vec<Value>, targets: Vec<(String, String, Rgb)>, fmt: &DateFmt) -> ImportDlg {
         let rows = events.iter().map(|e| (event_title(e), event_when(e, fmt))).collect();
         let alerts = crate::cal_extra::alerts_note(&events);
+        let preview_limited = import_preview_limited(&events);
         let visible = (0..events.len()).collect();
         ImportDlg { file: file.to_string(), picked: vec![true; events.len()], rows, visible, failures: HashMap::new(), waiting: HashMap::new(), result: None,
-            events: Arc::new(events), targets, target: 0, alerts, keep_alerts: true, busy: false, checking: false, error: None,
+            events: Arc::new(events), targets, target: 0, alerts, preview_limited, keep_alerts: true, busy: false, checking: false, error: None,
             first: 0, list: Rect::default(), bar: BarPointer::new().timer_name(IMPORT_BAR_TIMER) }
     }
 
@@ -665,7 +675,8 @@ impl Dlg {
         let row_h = if d.result.is_some() { 72.0 } else { ROW };
         let list_h = shown as f32 * row_h + 2.0;
         let alerts = !d.alerts.is_empty();
-        let body_h = 76.0 + list_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
+        let warn_h = if d.preview_limited && !d.retrying() { Self::WARNING_H } else { 0.0 };
+        let body_h = 76.0 + list_h + warn_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let (card, foot) = self.card(p, pal, win, IMPORT_W, body_h);
         let Dialog::Import(d) = &mut self.d else { return };
         let x = card.x + overlay::DIALOG_PAD;
@@ -685,7 +696,11 @@ impl Dlg {
             hits.push((DHit::All, ar));
         }
         // the events, each with its tick
-        let lr = Rect::new(x, card.y + 76.0, w, list_h);
+        if warn_h > 0.0 {
+            Self::address_warning(p, pal, x, card.y + 74.0, w,
+                "Some occurrences are not shown in the calendar preview. You can still import these events.", m);
+        }
+        let lr = Rect::new(x, card.y + 76.0 + warn_h, w, list_h);
         d.list = lr;
         let bar = d.scrollbar();
         p.frame(lr, 6.0, pal.field, pal.line);
@@ -857,6 +872,16 @@ mod tests {
             drop(g);
             assert!(read.checkpoint().is_err());
         }
+    }
+
+    #[test]
+    fn import_preview_warns_about_limited_series_and_keeps_all_events_selected() {
+        let event = serde_json::json!({"id":"frequency", "start":"2040-05-01T00:00:00", "duration":"PT1M",
+            "recurrenceRule":{"frequency":"minutely"}});
+        let dlg = ImportDlg::new("fixture.ics", vec![event; 20], Vec::new(), &DateFmt::default());
+        assert!(dlg.preview_limited);
+        assert_eq!(dlg.count(), 20);
+        assert_eq!(dlg.visible.len(), 20);
     }
 
     #[test]

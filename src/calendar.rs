@@ -10,6 +10,7 @@ use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{json, Value};
 use crate::ui_types::Color;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const HOUR_PX: f32 = 56.0;
 pub const CAL: &str = "urn:ietf:params:jmap:calendars";
@@ -26,12 +27,12 @@ pub struct Occ {
     pub base: String,
     #[allow(dead_code)]
     pub rid: Option<String>,
-    pub title: String,
+    pub title: Arc<str>,
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
     pub all_day: bool,
     pub calendar: String,
-    pub location: String,
+    pub location: Arc<str>,
     /// 0 event, 1 task, 2 birthday
     pub kind: u8,
     pub done: bool,
@@ -500,17 +501,38 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
 }
 
 pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> (Vec<Occ>, bool) {
-    const VIEW_OCCURRENCES: usize = 12_000;
-    const VIEW_TIME: std::time::Duration = std::time::Duration::from_millis(400);
-    expand_in_budget(events, people, cp, from, to, VIEW_OCCURRENCES, std::time::Instant::now() + VIEW_TIME)
+    expand_visible(events, people, cp, from, to, &HashSet::new())
 }
 
-fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate, cap: usize, deadline: std::time::Instant) -> (Vec<Occ>, bool) {
+pub(crate) const VIEW_ROWS: usize = 12_000;
+pub(crate) const LIMITED_NOTICE: &str = "Some events are not shown. Try a shorter date range.";
+const SERIES_ROWS: usize = 4096;
+
+pub(crate) fn display_text(value: &str) -> Arc<str> {
+    if value.len() <= 512 { return Arc::from(value); }
+    let cut = value.floor_char_boundary(509);
+    Arc::from(format!("{}…", &value[..cut]))
+}
+
+pub(crate) fn expand_visible(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate, hidden: &HashSet<String>) -> (Vec<Occ>, bool) {
+    expand_in_budget(events, people, cp, from, to, hidden, VIEW_ROWS, std::time::Duration::from_millis(400))
+}
+
+fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate, cap_hidden: &HashSet<String>, cap: usize, duration: std::time::Duration) -> (Vec<Occ>, bool) {
     let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
     let mut occ = vec![];
     let mut limited = false;
-    'series: for e in events {
-        if std::time::Instant::now() >= deadline || occ.len() == cap { limited = true; break; }
+    let mut rows = 0;
+    let repeats = |e: &Value| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object()
+        || e["excludedRecurrenceRules"].as_array().is_some_and(|rules| !rules.is_empty());
+    let mut deadline = None;
+    for e in events.iter().filter(|e| !repeats(e)).chain(events.iter().filter(|e| repeats(e))) {
+        let calendar = first_calendar(e);
+        if cap_hidden.contains(&calendar) { continue; }
+        let recurring = repeats(e);
+        let end = if recurring { *deadline.get_or_insert_with(|| std::time::Instant::now() + duration) }
+            else { std::time::Instant::now() + std::time::Duration::from_secs(1) };
+        if recurring && std::time::Instant::now() >= end { limited = true; break; }
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
             let Some(due) = e["due"].as_str().and_then(parse_local) else { continue };
@@ -518,10 +540,12 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
             let day = due.date().and_hms_opt(0, 0, 0).unwrap();
             if day < f || day >= t { continue; }
             let done = e["progress"] == "completed";
+            if rows == cap { limited = true; continue; }
+            rows += 1;
             occ.push(Occ {
                 id: format!("task:{}", e["id"].as_str().unwrap_or("")), base: e["id"].as_str().unwrap_or("").into(), rid: None,
-                title: format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)")),
-                start: day, end: day + Duration::days(1), all_day: true, calendar: first_calendar(e), location: String::new(), kind: 1, done,
+                title: display_text(&format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)"))),
+                start: day, end: day + Duration::days(1), all_day: true, calendar, location: Arc::from(""), kind: 1, done,
             });
             continue;
         }
@@ -530,31 +554,38 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
         // the window on the event's own clock, a day wider for zones far from the user's
         let (zf, zt) = (recurrence::local_to_zone(f, zone) - Duration::days(1), recurrence::local_to_zone(t, zone) + Duration::days(1));
         let id = e["id"].as_str().unwrap_or("").to_string();
-        let title = e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(no title)").to_string();
-        let location = location_of(e);
-        let calendar = first_calendar(e);
-        let (occurrences, bounded) = recurrence::occurrences_for_view(e, zf, zt, cap - occ.len(), deadline);
+        let title = display_text(e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(no title)"));
+        let location = display_text(&location_of(e));
+        let (occurrences, bounded) = recurrence::occurrences_for_view(e, zf, zt, (cap - rows).clamp(1, SERIES_ROWS), end);
+        let mut series_rows = 0;
         limited |= bounded;
         for o in occurrences {
-            if occ.len() == cap { limited = true; break 'series; }
             let (s, en) = if all_day { (o.start, o.end) } else { (recurrence::zone_to_local(o.start, zone), recurrence::zone_to_local(o.end, zone)) };
             if !(s < t && en > f) && !(s == en && s >= f && s < t) { continue; }
+            let last = if en > s { (en - Duration::seconds(1)).date() } else { s.date() };
+            let span = ((last.min(to - Duration::days(1)) - s.date().max(from)).num_days() + 1).max(1) as usize;
+            if rows + span > cap || series_rows + span > SERIES_ROWS {
+                limited = true;
+                continue;
+            }
+            rows += span;
+            series_rows += span;
             let p = o.patch.as_ref();
             occ.push(Occ {
                 id: match &o.rid { Some(r) => format!("{id}|{r}"), None => id.clone() },
                 base: id.clone(), rid: o.rid.clone(),
-                title: p.and_then(|p| p["title"].as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| title.clone()),
+                title: p.and_then(|p| p["title"].as_str()).filter(|x| !x.is_empty()).map(display_text).unwrap_or_else(|| title.clone()),
                 start: s, end: en, all_day,
                 calendar: calendar.clone(),
-                location: p.filter(|p| p.get("locations").is_some()).map(location_of).unwrap_or_else(|| location.clone()),
+                location: p.filter(|p| p.get("locations").is_some()).map(|p| display_text(&location_of(p))).unwrap_or_else(|| location.clone()),
                 kind: 0, done: false,
             });
         }
     }
-    if cp.birthdays {
+    if cp.birthdays && !cap_hidden.contains(BIRTHDAY_CAL) {
         let birthdays = crate::cal_extra::birthdays_in(people, from, to);
-        limited |= birthdays.len() > cap - occ.len();
-        occ.extend(birthdays.into_iter().take(cap - occ.len()));
+        limited |= birthdays.len() > cap - rows;
+        occ.extend(birthdays.into_iter().take(cap - rows));
     }
     occ.sort_by_key(|o| (o.start, !o.all_day));
     (occ, limited)
@@ -570,17 +601,49 @@ fn a_frequent_feed_shares_one_budget_across_series_and_ordinary_feeds_fit() {
     })).collect();
     assert_eq!(crate::cal_extra::validate_calendar(&feed).unwrap().len(), 512);
     let prefs = cal_prefs();
-    let (dense, limited) = expand_in_budget(&feed, &[], &prefs, day, next, 5000,
-        std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let (dense, limited) = expand_in_budget(&feed, &[], &prefs, day, next, &HashSet::new(), 5000, std::time::Duration::from_secs(30));
     assert!(limited && !dense.is_empty() && dense.len() <= 5000);
     let mut normal = feed;
     for event in &mut normal { event["recurrenceRule"]["frequency"] = serde_json::json!("weekly"); }
-    let (regular, limited) = expand_in_budget(&normal, &[], &prefs, day, next, 5000,
-        std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let (regular, limited) = expand_in_budget(&normal, &[], &prefs, day, next, &HashSet::new(), 5000, std::time::Duration::from_secs(30));
     assert!(!limited);
     assert_eq!(regular.len(), 512);
-    let (none, limited) = expand_in_budget(&normal, &[], &prefs, day, next, 5000, std::time::Instant::now());
+    let (none, limited) = expand_in_budget(&normal, &[], &prefs, day, next, &HashSet::new(), 5000, std::time::Duration::ZERO);
     assert!(none.is_empty() && limited);
+}
+
+#[test]
+fn invisible_recurrences_and_recurring_time_limits_cannot_displace_one_off_events() {
+    let day = NaiveDate::from_ymd_opt(2040, 5, 4).unwrap();
+    let prefs = cal_prefs();
+    let recurring = |id: &str, cal: &str| json!({"id":id, "calendarIds":{(cal):true}, "start":"2040-05-04T00:00:00", "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}});
+    let one = json!({"id":"one-off", "start":"2040-05-04T18:00:00", "duration":"PT1H"});
+    let (events, limited) = expand_in_budget(&[recurring("hidden","hide"), one.clone()], &[], &prefs,
+        day, day.succ_opt().unwrap(), &HashSet::from(["hide".into()]), 20, std::time::Duration::ZERO);
+    assert!(!limited && events.len() == 1 && events[0].id == "one-off");
+    let (events, limited) = expand_in_budget(&[recurring("dense","visible"), one], &[], &prefs,
+        day, day.succ_opt().unwrap(), &HashSet::new(), 20, std::time::Duration::ZERO);
+    assert!(limited && events.len() == 1 && events[0].id == "one-off");
+}
+
+#[test]
+fn month_buckets_cap_multiday_rows_and_share_large_occurrence_text() {
+    let from = NaiveDate::from_ymd_opt(2040, 5, 1).unwrap();
+    let to = from + Duration::days(42);
+    let start = from.and_hms_opt(0,0,0).unwrap();
+    let text = display_text(&"large field ".repeat(50_000));
+    let location = display_text(&"large location ".repeat(50_000));
+    let source = Occ { id:"e".into(), base:"e".into(), rid:None, title:text.clone(), location:location.clone(),
+        start, end: start + Duration::days(30), all_day:true, calendar:"a".into(), kind:0, done:false };
+    let occurrences = vec![source; 12_000];
+    let job = std::thread::spawn(move || bounded_day_indices(&occurrences, from, to));
+    let (days, limited) = job.join().unwrap();
+    let rows: usize = days.values().map(Vec::len).sum();
+    assert_eq!(rows, VIEW_ROWS);
+    assert!(limited && days.len() <= 42);
+    let bytes = days.values().map(|rows| rows.capacity() * std::mem::size_of::<usize>()).sum::<usize>() + text.len() + location.len();
+    assert!(bytes < 256 * 1024, "month index and shared text retained {bytes} bytes");
+    assert!(Arc::strong_count(&text) == 1 && Arc::strong_count(&location) == 1);
 }
 
 /// The last day an occurrence shows on (its start day when it ends where it starts).
@@ -598,19 +661,31 @@ fn covers(o: &Occ, d: NaiveDate) -> bool {
 /// The occurrences of each day of [from, to), in start order: an all-day or multi-day occurrence
 /// appears under every day it covers (its last covered day is [`covers_last`]), a timed one under
 /// its start day. The cells read their own day's bucket instead of scanning every occurrence.
+#[cfg(test)]
 pub fn bucket_by_day(occ: &[Occ], from: NaiveDate, to: NaiveDate) -> HashMap<NaiveDate, Vec<Occ>> {
-    let mut m: HashMap<NaiveDate, Vec<Occ>> = HashMap::new();
+    day_indices(occ, from, to).into_iter().map(|(d, indices)| (d, indices.into_iter().map(|i| occ[i].clone()).collect())).collect()
+}
+
+pub(crate) fn day_indices(occ: &[Occ], from: NaiveDate, to: NaiveDate) -> HashMap<NaiveDate, Vec<usize>> {
+    bounded_day_indices(occ, from, to).0
+}
+
+pub(crate) fn bounded_day_indices(occ: &[Occ], from: NaiveDate, to: NaiveDate) -> (HashMap<NaiveDate, Vec<usize>>, bool) {
+    let mut m: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
+    let mut remaining = VIEW_ROWS;
     let last_day = to - Duration::days(1);
-    for o in occ {
+    for (i, o) in occ.iter().enumerate() {
         let first = o.start.date().max(from);
         let last = covers_last(o).min(last_day);
         let mut d = first;
         while d <= last {
-            m.entry(d).or_default().push(o.clone());
+            if remaining == 0 { return (m, true); }
+            remaining -= 1;
+            m.entry(d).or_default().push(i);
             d += Duration::days(1);
         }
     }
-    m
+    (m, false)
 }
 
 /// Where one timed occurrence sits across its day column: its column, how many columns it spans
@@ -732,7 +807,7 @@ mod tests {
         assert_eq!(weekly[2].id, "e1|2026-11-17T10:00:00");
         assert_eq!((weekly[0].end - weekly[0].start).num_minutes(), 90);
         let allday = o.iter().find(|x| x.base == "e2").unwrap();
-        assert_eq!(allday.title, "(no title)");
+        assert_eq!(allday.title.as_ref(), "(no title)");
         assert!(covers(allday, NaiveDate::from_ymd_opt(2026, 11, 6).unwrap()));
         assert!(!covers(allday, NaiveDate::from_ymd_opt(2026, 11, 7).unwrap()));
     }
@@ -767,7 +842,7 @@ mod tests {
         let worker = expand(&evs, &[], &cp, f, to);
         assert_eq!(worker, occurrences_in(&evs, f, to));
         let events: Vec<(String, String, String)> = worker.iter().filter(|o| o.kind != 1)
-            .map(|o| (o.title.clone(), o.start.to_string(), o.end.to_string())).collect();
+            .map(|o| (o.title.to_string(), o.start.to_string(), o.end.to_string())).collect();
         assert_eq!(events, vec![
             ("Weekly".to_string(), "2026-11-03 10:00:00".to_string(), "2026-11-03 11:30:00".to_string()),
             ("(no title)".to_string(), "2026-11-05 00:00:00".to_string(), "2026-11-07 00:00:00".to_string()),
@@ -793,7 +868,7 @@ mod tests {
         let t = f + Duration::days(366);
         let ahead = events_between(&evs, &[], &cp, f, t);
         assert_eq!(ahead.len(), 1, "got {ahead:?}");
-        assert_eq!(ahead[0].title, "Stand-up");
+        assert_eq!(ahead[0].title.as_ref(), "Stand-up");
         assert!(ahead.iter().all(|o| o.kind == 0), "no tasks or birthdays");
         assert!(events_between(&evs, &[], &cp, f, f + Duration::days(1)).is_empty(), "a window that misses it holds nothing");
     }
@@ -883,7 +958,7 @@ mod tests {
         let mk = |kind: u8, all_day: bool, s: &str, e: &str, cal: &str| Occ {
             id: format!("o{kind}{s}"), base: String::new(), rid: None, title: "t".into(),
             start: parse_local(s).unwrap(), end: parse_local(e).unwrap(), all_day,
-            calendar: cal.into(), location: String::new(), kind, done: false,
+            calendar: cal.into(), location: "".into(), kind, done: false,
         };
         let evs = vec![
             mk(0, false, "2026-11-02T09:00:00", "2026-11-02T10:30:00", "a"),
@@ -1149,7 +1224,7 @@ pub fn glance_today(occ: &[Occ], hidden: &HashSet<String>, range: (NaiveDate, Na
         .filter(|o| o.start.date() <= today && (o.end.date() > today || o.start.date() == today))
         .collect();
     let next = on.iter().find(|o| o.end > now && !o.all_day).or(on.iter().find(|o| o.all_day))
-        .map(|o| if o.all_day { o.title.clone() } else { format!("{} {}", o.title, fmt_time(o.start, h12)) })
+        .map(|o| if o.all_day { o.title.to_string() } else { format!("{} {}", o.title, fmt_time(o.start, h12)) })
         .unwrap_or_default();
     Some((on.len(), next))
 }
@@ -1183,7 +1258,7 @@ pub fn next_with(events: &[Value], occ: &[Occ], email: &str, now: NaiveDateTime,
     }).filter_map(|ev| ev["id"].as_str().map(String::from)).collect();
     if with.is_empty() { return None; }
     occ.iter().filter(|o| o.end > now && with.contains(&o.id)).min_by_key(|o| o.start)
-        .map(|o| (format!("{} {}", o.start.format("%a"), if o.all_day { "all day".to_string() } else { fmt_time(o.start, h12) }), o.title.clone()))
+        .map(|o| (format!("{} {}", o.start.format("%a"), if o.all_day { "all day".to_string() } else { fmt_time(o.start, h12) }), o.title.to_string()))
 }
 
 // ---------------- summary tiles, the event context panel ----------------
@@ -1248,7 +1323,7 @@ mod glance_tests {
 
     fn occ(h: u32, m: u32, mins: i64) -> Occ {
         let s = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap().and_hms_opt(h, m, 0).unwrap();
-        Occ { id: format!("{h}:{m}"), base: String::new(), rid: None, title: String::new(), start: s, end: s + Duration::minutes(mins), all_day: false, calendar: String::new(), location: String::new(), kind: 0, done: false }
+        Occ { id: format!("{h}:{m}"), base: String::new(), rid: None, title: "".into(), start: s, end: s + Duration::minutes(mins), all_day: false, calendar: String::new(), location: "".into(), kind: 0, done: false }
     }
 
     fn lanes(list: &[Occ]) -> Vec<(usize, usize, usize)> {

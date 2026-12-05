@@ -111,6 +111,11 @@ def run(exe, out, theme):
         limited = state("cal state")
         assert limited["recurrence_limited"] and 0 < limited["occurrences"] <= 12000, limited
         shot("calendar-limited-feed")
+        send("cal view month")
+        send("cal demo dense-multiday")
+        limited = state("cal state")
+        assert limited["recurrence_limited"] and 0 < limited["occurrences"] < 4096, limited
+        shot("calendar-limited-multiday-month")
 
         send("contacts open")
         send("contacts select 8")

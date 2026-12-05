@@ -178,7 +178,7 @@ mod tests {
     fn the_details_say_when_in_the_same_words() {
         let gb = DateFmt::new(Region::Gb, false);
         let s = d(2026, 11, 26).and_hms_opt(10, 0, 0).unwrap();
-        let o = |start: NaiveDateTime, mins: i64, all_day: bool| Occ { id: "e".into(), base: "e".into(), rid: None, title: "T".into(), start, end: start + Duration::minutes(mins), all_day, calendar: "c".into(), location: String::new(), kind: 0, done: false };
+        let o = |start: NaiveDateTime, mins: i64, all_day: bool| Occ { id: "e".into(), base: "e".into(), rid: None, title: "T".into(), start, end: start + Duration::minutes(mins), all_day, calendar: "c".into(), location: "".into(), kind: 0, done: false };
         assert_eq!(gb.when(&o(s, 90, false)), "Thu 26 Nov \u{b7} 10:00 \u{2013} 11:30");
         let day = d(2026, 11, 23).and_hms_opt(0, 0, 0).unwrap();
         assert_eq!(gb.when(&o(day, 24 * 60, true)), "Mon 23 Nov \u{b7} all day");

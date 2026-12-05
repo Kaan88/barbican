@@ -55,6 +55,65 @@ struct CalExpansion {
     prefs: calendar::CalPrefs,
     from: NaiveDate,
     to: NaiveDate,
+    hidden: HashSet<String>,
+    query: String,
+    view: View,
+    fmt: crate::cal_fmt::DateFmt,
+    today: NaiveDate,
+    cals: Vec<Value>,
+    subs: Vec<String>,
+    tasks_enabled: bool,
+}
+
+struct TaskRows {
+    tasks: Vec<cal_extra::TaskItem>,
+    counts: Vec<i32>,
+    lists: Vec<(String, String, [u8; 3], i32)>,
+}
+
+struct CalRows {
+    occs: Vec<calendar::Occ>,
+    limited: bool,
+    month_days: Option<Arc<HashMap<NaiveDate, Vec<usize>>>>,
+    agenda: Vec<cal_extra::AgendaRow>,
+    split_masters: HashMap<String, Value>,
+    ev_colors: HashMap<String, [u8; 3]>,
+    tasks: Option<TaskRows>,
+}
+
+impl CalExpansion {
+    fn build(&self) -> CalRows {
+        let (mut occs, mut limited) = calendar::expand_visible(&self.events, &self.people, &self.prefs, self.from, self.to, &self.hidden);
+        if !self.query.is_empty() {
+            occs.retain(|o| o.title.to_lowercase().contains(&self.query) || o.location.to_lowercase().contains(&self.query));
+        }
+        let month_days = (self.view == View::Month).then(|| {
+            let (days, dropped) = calendar::bounded_day_indices(&occs, self.from, self.to);
+            limited |= dropped;
+            Arc::new(days)
+        });
+        let agenda = if self.view == View::Agenda {
+            cal_extra::agenda_rows(&occs, self.from, self.to, &self.cals, &self.subs, &self.fmt, self.today)
+        } else { Vec::new() };
+        let shown: HashSet<&str> = occs.iter().map(|o| o.base.as_str()).collect();
+        let in_view = |e: &&Value| e["id"].as_str().is_some_and(|id| shown.contains(id));
+        let split_masters = self.events.iter().filter(in_view).filter(|e| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object())
+            .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
+        let ev_colors = self.events.iter().filter(in_view).filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
+        let tasks = self.tasks_enabled.then(|| {
+            let (tasks, counts) = cal_extra::tasks_view(&self.events, &self.cals, &self.hidden, 0, None, self.today, &self.fmt);
+            let own = cal_extra::own_lists(&self.cals, &self.subs);
+            let flagged = own.iter().any(|c| c["_tasks"] == true);
+            let mut open = HashMap::new();
+            for task in tasks.iter().filter(|t| !t.done) { *open.entry(task.form.list.as_str()).or_insert(0) += 1; }
+            let lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
+                let id = c["id"].as_str().unwrap_or_default();
+                (id.to_owned(), cal_editor::calendar_label(c), cp::color_of(&self.cals, id), open.get(id).copied().unwrap_or(0))
+            }).collect();
+            TaskRows { tasks, counts, lists }
+        });
+        CalRows { occs, limited, month_days, agenda, split_masters, ev_colors, tasks }
+    }
 }
 
 impl CalUi {
@@ -294,7 +353,7 @@ impl Shell {
     }
 
     fn select_calendar_occurrence(&mut self, id: &str, exact: bool) -> bool {
-        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.id == id || (!exact && o.base == id)).map(|o| o.id.clone()));
+        let occurrence = self.cal.page.as_ref().filter(|p| !p.loading).and_then(|p| p.occs.iter().find(|o| o.id == id || (!exact && o.base == id)).map(|o| o.id.clone()));
         let Some(id) = occurrence else { return false };
         let details = self.cal_details(&id);
         if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
@@ -460,29 +519,27 @@ impl Shell {
         if demo::mockups() { cpf.tasks_on_calendar = false; }
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
-        page.split_masters = self.cal.events.iter().filter(|e| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object())
-            .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
-        // The events' own colours for the menu and calendar views.
-        page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
             page.recurrence_limited = false;
             page.occs.clear();
+            page.month_days = None;
             page.agenda.clear();
             page.tasks.clear();
             return;
         }
+        page.begin_expansion();
         let (from, to) = page.range();
-        // Contacts are held on the UI thread. Capture their shared snapshot for the worker.
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
+        let job = CalExpansion { events: self.cal.events.clone(), prefs: cpf, from, to, people,
+            hidden: page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect(),
+            query: page.query.trim().to_lowercase(), view: page.view, fmt: page.fmt.clone(), today: page.today,
+            cals: self.cal.cals.clone(), subs: self.cal.subs.clone(), tasks_enabled: page.tasks_enabled };
         if self.demo {
-            let result = calendar::expand_with_limit(&self.cal.events, &people, &cpf, from, to);
-            self.cal_expanded(from, to, result);
+            self.cal_expanded(job.build());
             return;
         }
-        page.loading = true;
-        let job = CalExpansion { events: self.cal.events.clone(), prefs: cpf, from, to, people };
         if self.cal.expansion.is_some() { self.cal.next_expansion = Some(job); }
         else { self.run_cal_expansion(job); }
     }
@@ -491,35 +548,29 @@ impl Shell {
         let expansion = Arc::new(());
         self.cal.expansion = Some(expansion.clone());
         std::thread::spawn(move || {
-            let result = calendar::expand_with_limit(&job.events, &job.people, &job.prefs, job.from, job.to);
+            let result = job.build();
             post::hop(move |sh, cx| {
                 if !sh.cal.expansion.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &expansion)) { return; }
                 sh.cal.expansion = None;
                 if let Some(next) = sh.cal.next_expansion.take() { sh.run_cal_expansion(next); return; }
-                sh.cal_expanded(job.from, job.to, result);
+                sh.cal_expanded(result);
                 sh.select_global_event();
                 cx.request_redraw_all();
             });
         });
     }
 
-    fn cal_expanded(&mut self, from: NaiveDate, to: NaiveDate, result: (Vec<calendar::Occ>, bool)) {
+    fn cal_expanded(&mut self, result: CalRows) {
         let Some(page) = self.cal.page.as_mut() else { return };
         page.loading = false;
-        (page.occs, page.recurrence_limited) = result;
-        let vis = page.visible_occs();
-        page.agenda = cal_extra::agenda_rows(&vis, from, to, &self.cal.cals, &self.cal.subs, &page.fmt, page.today);
-        if page.tasks_enabled {
-            let hidden: HashSet<String> = page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect();
-            let (tasks, counts) = cal_extra::tasks_view(&self.cal.events, &self.cal.cals, &hidden, 0, None, page.today, &page.fmt);
-            // the sidebar's task lists with what is open in each; the view narrowed to one of them
-            let own = cal_extra::own_lists(&self.cal.cals, &self.cal.subs);
-            let flagged = own.iter().any(|c| c["_tasks"] == true);
-            page.task_lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
-                let id = c["id"].as_str().unwrap_or("").to_string();
-                let open = tasks.iter().filter(|t| t.form.list == id && !t.done).count() as i32;
-                (id.clone(), cal_editor::calendar_label(c), cp::color_of(&self.cal.cals, &id), open)
-            }).collect();
+        page.occs = result.occs;
+        page.recurrence_limited = result.limited;
+        page.month_days = result.month_days;
+        page.agenda = result.agenda;
+        page.split_masters = result.split_masters;
+        page.ev_colors = result.ev_colors;
+        if let Some(TaskRows { tasks, counts, lists }) = result.tasks {
+            page.task_lists = lists;
             if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
             page.tasks = match page.task_list.as_ref() { Some(l) => tasks.into_iter().filter(|t| &t.form.list == l).collect(), None => tasks };
             page.task_counts = counts;
@@ -600,7 +651,7 @@ impl Shell {
 
     /// The details of the selected occurrence (the Day view's panel).
     fn cal_details(&self, id: &str) -> Option<Details> {
-        let page = self.cal.page.as_ref()?;
+        let page = self.cal.page.as_ref().filter(|p| !p.loading)?;
         let o = page.occs.iter().find(|o| o.id == id)?;
         let master = self.cal.events.iter().find(|e| e["id"] == o.base.as_str())?;
         let cal = self.cal.cals.iter().find(|c| c["id"] == o.calendar.as_str());
@@ -621,7 +672,7 @@ impl Shell {
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
         Some(Details {
-            id: id.to_string(), title: o.title.clone(), when: page.fmt.when(o), repeat, location: o.location.clone(),
+            id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
             calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color: page.ev_colors.get(&o.base).copied().unwrap_or_else(|| page.color_for(&o.calendar)),
             guests, guests_line: line, notes: cal_editor::description_text(master), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: String::new(), rsvp: None,
@@ -902,7 +953,14 @@ impl Shell {
             Ok(()) => { if !ok.is_empty() { self.status = ok; } }
             Err(e) => self.status = format!("Could not save the change: {e}"),
         }
-        if matches!(self.session, Session::Live { .. }) { self.cal_load(true); } else { self.cal_sync(); }
+        if matches!(self.session, Session::Live { .. }) {
+            if res.is_ok() {
+                self.cal.expansion = None;
+                self.cal.next_expansion = None;
+                if let Some(page) = self.cal.page.as_mut() { page.begin_expansion(); }
+            }
+            self.cal_load(true);
+        } else { self.cal_sync(); }
     }
 
     fn cal_run_live(c: &jmap::Client, op: Op, events: &[Value], cals: &[Value], subs: &[String], today: NaiveDate, me: &[String]) -> Result<usize, String> {
@@ -1682,14 +1740,16 @@ impl Shell {
                 Arc::make_mut(&mut self.cal.events).extend(demo_cal::allday_cluster(today));
                 Act::Range
             }
-            "demo" if matches!(arg, "dense" | "dense-feed") => {
+            "demo" if matches!(arg, "dense" | "dense-feed" | "dense-multiday") => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
                 let today = self.cal_today().0;
                 let events = Arc::make_mut(&mut self.cal.events);
                 events.retain(|e| !e["id"].as_str().is_some_and(|id| id.starts_with("demo-dense")));
                 let n = if arg == "dense-feed" { 256 } else { 1 };
-                events.extend((0..n).map(|i| json!({"id":format!("demo-dense-{i}"), "title":"Dense repeating event",
-                    "start":format!("{today}T00:00:00"), "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"},
+                let duration = if arg == "dense-multiday" { "P30D" } else { "PT1M" };
+                let title = if arg == "dense-multiday" { "Dense multi-day event ".repeat(8_192) } else { "Dense repeating event".into() };
+                events.extend((0..n).map(|i| json!({"id":format!("demo-dense-{i}"), "title":title,
+                    "start":format!("{today}T00:00:00"), "duration":duration, "recurrenceRule":{"frequency":"minutely"},
                     "calendarIds":{"c-personal":true}})));
                 Act::Range
             }

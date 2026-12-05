@@ -149,8 +149,8 @@ pub fn birthdays_in(cards: &[Value], from: NaiveDate, to: NaiveDate) -> Vec<Occ>
                 let start = date.and_hms_opt(0, 0, 0).unwrap();
                 out.push(Occ {
                     id: format!("bday:{}:{key}:{year}", c["id"].as_str().unwrap_or("")), base: String::new(), rid: None,
-                    title: format!("\u{1F382} {name}{age}"), start, end: start + Duration::days(1), all_day: true,
-                    calendar: BIRTHDAY_CAL.into(), location: String::new(), kind: 2, done: false,
+                    title: calendar::display_text(&format!("\u{1F382} {name}{age}")), start, end: start + Duration::days(1), all_day: true,
+                    calendar: BIRTHDAY_CAL.into(), location: Arc::from(""), kind: 2, done: false,
                 });
             }
         }
@@ -187,9 +187,9 @@ pub struct AgendaRow {
     pub header: String,
     pub today: bool,
     pub id: String,
-    pub title: String,
+    pub title: Arc<str>,
     pub time: String,
-    pub location: String,
+    pub location: Arc<str>,
     pub color: Color,
     /// 0 event, 1 task, 2 read-only (birthday, subscription)
     pub kind: i32,
@@ -202,16 +202,15 @@ pub struct AgendaRow {
 /// subscription calendars' ids.
 pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Value], subs: &[String], f: &crate::cal_fmt::DateFmt, today: NaiveDate) -> Vec<AgendaRow> {
     let mut rows: Vec<AgendaRow> = vec![];
+    let indices = calendar::day_indices(visible, from, to);
+    let occupied: usize = indices.values().map(Vec::len).sum();
     let mut d = from;
     while d < to {
         let ds = d.and_hms_opt(0, 0, 0).unwrap();
-        let mut day: Vec<&Occ> = visible.iter().filter(|o| {
-            let last = if o.end > o.start { o.end - Duration::seconds(1) } else { o.start };
-            o.start < ds + Duration::days(1) && last >= ds
-        }).collect();
+        let mut day: Vec<&Occ> = indices.get(&d).into_iter().flatten().map(|&i| &visible[i]).collect();
         // all-day first, then by when the item shows on this day
         day.sort_by_key(|o| (if o.all_day || o.start < ds { ds } else { o.start }, !o.all_day, o.title.to_lowercase()));
-        if !day.is_empty() || d == today {
+        if !day.is_empty() || (d == today && occupied < calendar::VIEW_ROWS) {
             let header = if d == today { format!("Today, {}", f.long_day(d)) } else if d == today + Duration::days(1) { format!("Tomorrow, {}", f.long_day(d)) } else { f.long_day(d) };
             let mut first = true;
             if day.is_empty() {
@@ -222,7 +221,7 @@ pub fn agenda_rows(visible: &[Occ], from: NaiveDate, to: NaiveDate, cals: &[Valu
                     else { Color::from_rgb_u8(0x3b, 0x82, 0xf6) };
                 rows.push(AgendaRow {
                     header: if first { header.clone() } else { String::new() }, today: d == today,
-                    id: o.id.clone(), title: if o.kind == 1 { agenda_task_title(&o.title) } else { o.title.as_str() }.to_string(), time: agenda_time(o, d, f.h12), location: o.location.clone(),
+                    id: o.id.clone(), title: if o.kind == 1 { Arc::from(agenda_task_title(&o.title)) } else { o.title.clone() }, time: agenda_time(o, d, f.h12), location: o.location.clone(),
                     color, kind: if o.kind == 1 { 1 } else if o.kind == 2 || subs.contains(&o.calendar) { 2 } else { 0 }, done: o.done, empty: false,
                 });
                 first = false;
@@ -860,11 +859,15 @@ pub fn url_warning(text: &str) -> &'static str {
 /// changed ones updated (Bulwark refreshICalSubscription). Returns how many were created.
 pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     let url = normalize_feed_url(sub["url"].as_str().unwrap_or("")).ok_or("This isn't a calendar address.")?;
+    let body = fetch_feed(&url)?;
+    refresh_feed_bytes(c, sub, &url, body)
+}
+
+fn refresh_feed_bytes(c: &Client, sub: &Value, url: &str, body: Vec<u8>) -> Result<usize, String> {
     let cal = sub["calendarId"].as_str().unwrap_or("").to_string();
     let (acc, raw) = calendar::server_ref(c, &cal);
-    let body = fetch_feed(&url)?;
     let mut feed = parse_ics(c, body)?;
-    fill_uids(&url, &mut feed);
+    fill_uids(url, &mut feed);
     let ids = c.query_all("CalendarEvent/query", &acc, json!({"filter": {"inCalendar": raw}}))
         .or_else(|_| c.query_all("CalendarEvent/query", &acc, json!({})))?;
     let have: Vec<Value> = c.get_all("CalendarEvent/get", &acc, &ids, None)?.into_iter().filter(|e| e["calendarIds"].get(&raw).is_some()).collect();
@@ -1296,6 +1299,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Stalwart on the configured disposable port"]
+    fn live_calendar_feed_refresh_is_read_only_on_the_second_refresh() {
+        let password = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("disposable password");
+        let c = crate::live_stalwart::connect("alice@barbican.test", &password);
+        let acc = c.account_for(crate::calendar::CAL);
+        let tag = format!("feed-default-rule-{}", chrono::Utc::now().timestamp_millis());
+        let reply = c.call(json!([["Calendar/set", {"accountId":acc,"create":{"fixture":{"name":tag}}}, "c"]])).unwrap();
+        let id = reply[0][1]["created"]["fixture"]["id"].as_str().unwrap();
+        struct Cleanup<'a>(&'a Client, &'a str, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.call(json!([["Calendar/set", {"accountId":self.1,"destroy":[self.2],"onDestroyRemoveEvents":true}, "d"]])).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(&c, &acc, id);
+        let url = "https://calendar.example.test/feed.ics";
+        let sub = json!({"calendarId":id,"url":url});
+        let feed = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mdmail//Fixture//EN\r\nBEGIN:VEVENT\r\nUID:{tag}\r\nDTSTAMP:20400501T000000Z\r\nDTSTART:20400507T090000Z\r\nDURATION:PT30M\r\nSUMMARY:Refresh rule fixture\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let state = || c.call(json!([["CalendarEvent/get", {"accountId":acc,"ids":[]}, "state"]])).unwrap()[0][1]["state"].clone();
+        assert_eq!(refresh_feed_bytes(&c, &sub, url, feed.clone().into_bytes()).unwrap(), 1);
+        let before = state();
+        let logfile = std::env::var_os("MDMAIL_JMAP_TRACE").map(std::path::PathBuf::from);
+        let read_trace = || logfile.as_ref().map(|p| std::fs::read_to_string(p).unwrap());
+        let mark = read_trace().as_ref().map_or(0, String::len);
+        let defaults = feed.replace("BYDAY=MO", "BYDAY=MO;RSCALE=GREGORIAN;SKIP=OMIT");
+        assert_eq!(refresh_feed_bytes(&c, &sub, url, defaults.into_bytes()).unwrap(), 0);
+        assert_eq!(state(), before);
+        if let Some(trace) = read_trace() {
+            let second = &trace[mark..];
+            assert!(second.contains("CalendarEvent/query") && !second.contains("CalendarEvent/set") && !second.contains("Email/set"), "{second}");
+        }
+    }
+
+    #[test]
     fn feed_refresh_compares_by_hour_and_by_minute_in_singular_rules() {
         let feed = json!({"start":"2026-12-01T10:00:00", "recurrenceRule":{
             "frequency":"daily", "byHour":[10,11], "byMinute":[5,30]
@@ -1645,9 +1682,9 @@ mod tests {
         ];
         let o = birthdays_in(&cards, d("2026-11-01"), d("2026-12-31"));
         assert_eq!(o.len(), 2);
-        assert_eq!(o[0].title, "\u{1F382} Ann Lee (36)");
+        assert_eq!(o[0].title.as_ref(), "\u{1F382} Ann Lee (36)");
         assert_eq!(o[0].id, "bday:c1:b:2026");
-        assert_eq!(o[1].title, "\u{1F382} No Year");
+        assert_eq!(o[1].title.as_ref(), "\u{1F382} No Year");
         let leap = birthdays_in(&cards, d("2027-02-01"), d("2027-03-01"));
         assert_eq!(leap[0].start.date(), d("2027-02-28"));
         assert_eq!(birthday_parts(&json!({"@type": "Timestamp", "utc": "1985-03-04T00:00:00Z"})), Some((3, 4, Some(1985))));
@@ -1713,14 +1750,14 @@ mod tests {
         // and the birthday calendar still reads the same list
         let o = birthdays_in(&a, d("2026-11-01"), d("2026-12-01"));
         assert_eq!(o.len(), 1);
-        assert_eq!(o[0].title, "\u{1F382} Ann Lee (36)");
+        assert_eq!(o[0].title.as_ref(), "\u{1F382} Ann Lee (36)");
         set_people(vec![]);
     }
 
     #[test]
     fn agenda_parts() {
         let mk = |s: &str, e: &str| Occ { id: "x".into(), base: "x".into(), rid: None, title: "t".into(), start: parse_local(s).unwrap(), end: parse_local(e).unwrap(),
-            all_day: false, calendar: "c".into(), location: String::new(), kind: 0, done: false };
+            all_day: false, calendar: "c".into(), location: "".into(), kind: 0, done: false };
         let o = mk("2026-11-16T22:00:00", "2026-11-18T07:30:00");
         assert_eq!(agenda_time(&o, d("2026-11-16"), false), "22:00 – 07:30");
         assert_eq!(agenda_time(&o, d("2026-11-17"), false), "All day");

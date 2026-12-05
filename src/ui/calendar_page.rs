@@ -346,6 +346,7 @@ pub struct Page {
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
     pub recurrence_limited: bool,
+    pub month_days: Option<std::sync::Arc<std::collections::HashMap<NaiveDate, Vec<usize>>>>,
     pub(super) split_review: Vec<crate::cal_editor::SplitNotice>,
     pub split_masters: std::collections::HashMap<String, serde_json::Value>,
     following_refusal: Option<&'static str>,
@@ -574,7 +575,7 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -690,6 +691,13 @@ impl Page {
     }
 
     // ---------------- ranges and navigation ----------------
+
+    pub(super) fn begin_expansion(&mut self) {
+        self.loading = true;
+        self.occs.clear();
+        self.month_days = None;
+        self.agenda.clear();
+    }
 
     /// The dates [from, to) the occurrences must cover for the view on screen.
     pub fn range(&self) -> (NaiveDate, NaiveDate) {
@@ -1876,7 +1884,7 @@ impl Page {
                 let notice = Rect::new(body.x, body.y, body.w, notice_h);
                 p.fill(notice, mix(pal.warn, pal.page, 0.9));
                 p.text(Face::Ui, m.text_small, notice.x + 16.0, notice.cy(),
-                    "Some events are not shown. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
+                    crate::calendar::LIMITED_NOTICE, pal.text, (notice.w - 32.0).max(0.0));
                 body.y += notice.h;
                 body.h = (body.h - notice.h).max(0.0);
             }
@@ -1917,7 +1925,7 @@ impl Page {
         let (x, y) = if at.w > 400.0 {
             // an agenda row: to the right of its text, level with it; when the text leaves no
             // room, above the row (or under it at the top of the list)
-            let sub = if o.location.is_empty() { cal.clone() } else { o.location.clone() };
+            let sub = if o.location.is_empty() { cal.as_str() } else { o.location.as_ref() };
             let text_end = at.x + AGENDA_TEXT_X + p.measure(Face::Semibold, m.text, &o.title).max(p.measure(Face::Ui, m.text_small, &sub)) + 24.0;
             let x = text_end.max(at.right() - w - 8.0);
             if x + w <= area.right() - 8.0 {
@@ -2051,7 +2059,7 @@ impl Page {
         let w = self.win;
         if opts.is_empty() {
             let title = if let Ask::Delete(id) = &ask {
-                self.occ(id).map(|o| o.title.as_str()).or_else(|| self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.as_str()))
+                self.occ(id).map(|o| o.title.as_ref()).or_else(|| self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.as_str()))
                     .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
             } else { title.into() };
             let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
@@ -2596,7 +2604,6 @@ impl Page {
 
     fn draw_month(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let (from, _) = self.range();
-        let vis: Vec<Occ> = self.visible().into_iter().cloned().collect();
         p.fill(Rect::new(body.x, body.y, body.w, 1.0), pal.line);
         let colw = (body.w / 7.0).floor();
         let rows = 6.0;
@@ -2607,7 +2614,10 @@ impl Page {
             p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
             p.text(Face::Semibold, m.text_label, r.x + 8.0, r.cy(), &upper(&d.format("%a").to_string()), pal.muted, r.w - 12.0);
         }
-        let by_day = crate::calendar::bucket_by_day(&vis.iter().map(|o| (*o).clone()).collect::<Vec<_>>(), from, from + Duration::days(42));
+        #[cfg(not(test))]
+        let by_day = self.month_days.clone().unwrap_or_default();
+        #[cfg(test)]
+        let by_day = self.month_days.clone().unwrap_or_else(|| std::sync::Arc::new(crate::calendar::day_indices(&self.occs, from, from + Duration::days(42))));
         for i in 0..42 {
             let d = from + Duration::days(i);
             let (col, row) = (i % 7, i / 7);
@@ -2624,14 +2634,15 @@ impl Page {
             let today = d == self.today;
             if today { p.rbox(dr, 11.0, pal.accent); }
             p.text_center(if today { Face::Semibold } else { Face::Ui }, m.text_small, dr, &label, if today { pal.on_accent } else if out { pal.faint } else { pal.text });
-            let day: Vec<&Occ> = by_day.get(&d).map(|v| v.iter().collect()).unwrap_or_default();
+            let day = by_day.get(&d).map(Vec::as_slice).unwrap_or_default();
             let avail = cell.h - 8.0 - 24.0;
             let fit_all = day.len() as f32 * (CHIP_H + 2.0) <= avail + 2.0;
             let k = if fit_all { day.len() } else { (((avail - 12.0) / (CHIP_H + 2.0)).floor().max(0.0)) as usize };
             let mut y = cell.y + 4.0 + 24.0;
-            for o in day.iter().take(k) {
+            for &index in day.iter().take(k) {
+                let Some(o) = self.occs.get(index).cloned() else { continue };
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                self.draw_chip(p, pal, r, o, m, true);
+                self.draw_chip(p, pal, r, &o, m, true);
                 y += CHIP_H + 2.0;
             }
             if day.len() > k {
@@ -2668,7 +2679,9 @@ impl Page {
         }
         let mut y = area.y - self.scroll;
         let scale = self.agenda_row_scale;
-        for r in self.agenda.clone() {
+        let agenda = std::mem::take(&mut self.agenda);
+        for r in &agenda {
+            if y > area.bottom() { break; }
             if !r.header.is_empty() {
                 let h = Rect::new(area.x, y, area.w, 36.0 * scale);
                 if h.bottom() > area.y && h.y < area.bottom() {
@@ -2689,10 +2702,12 @@ impl Page {
             p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 17.0 * scale - 5.0, 10.0, 10.0), 5.0, c);
             let tx = row.x + AGENDA_TEXT_X;
             p.text(Face::Semibold, m.text, tx, row.y + 17.0 * scale, &r.title, pal.text, row.right() - tx - 12.0);
-            let sub = if r.location.is_empty() { self.cal_name_of(&r.id) } else { r.location.clone() };
-            p.text(Face::Ui, m.text_small, tx, row.y + 35.0 * scale, &sub, pal.muted, row.right() - tx - 12.0);
+            let cal;
+            let sub = if r.location.is_empty() { cal = self.cal_name_of(&r.id); &cal } else { r.location.as_ref() };
+            p.text(Face::Ui, m.text_small, tx, row.y + 35.0 * scale, sub, pal.muted, row.right() - tx - 12.0);
             self.hits.push((Hit::Row(r.id.clone()), row));
         }
+        self.agenda = agenda;
     }
 
     fn cal_name_of(&self, id: &str) -> String {
@@ -3200,7 +3215,7 @@ mod tests {
             CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false },
             CalInfo { id: "b".into(), name: "B".into(), color: [4, 5, 6], shown: true, writable: false, group: Group::Mine, tasks: false },
         ];
-        let o = |id: &str, cal: &str| Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: cal.into(), location: String::new(), kind: 0, done: false };
+        let o = |id: &str, cal: &str| Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: cal.into(), location: "".into(), kind: 0, done: false };
         p.occs = vec![o("1", "a"), o("2", "b")];
         assert_eq!(p.visible().len(), 2);
         assert!(matches!(p.toggle_cal(1), Act::Shown(id, false) if id == "b"));
@@ -3233,7 +3248,7 @@ mod tests {
     fn a_series_asks_which_occurrences_before_a_delete_or_a_move() {
         let mut p = page();
         p.cals = vec![CalInfo { id: "a".into(), name: "A".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
-        let mk = |id: &str, rid: Option<&str>| Occ { id: id.into(), base: "e".into(), rid: rid.map(String::from), title: "T".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false };
+        let mk = |id: &str, rid: Option<&str>| Occ { id: id.into(), base: "e".into(), rid: rid.map(String::from), title: "T".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: "".into(), kind: 0, done: false };
         p.occs = vec![mk("e", None), mk("s|2026-11-25T11:42:00", Some("2026-11-25T11:42:00"))];
         // A plain event defaults to Cancel. Moving to Delete confirms the one event.
         assert!(matches!(p.ask_delete("e".into()), Act::Redraw));
@@ -3299,7 +3314,7 @@ mod tests {
         let mut p = page();
         let cal = |id: &str, g: Group, w: bool| CalInfo { id: id.into(), name: id.to_uppercase(), color: [1, 2, 3], shown: true, writable: w, group: g, tasks: false };
         p.cals = vec![cal("a", Group::Mine, true), cal("b", Group::Mine, true), cal("s", Group::Subscribed, false)];
-        p.occs = vec![Occ { id: "e".into(), base: "e".into(), rid: None, title: "Q3".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false }];
+        p.occs = vec![Occ { id: "e".into(), base: "e".into(), rid: None, title: "Q3".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: "".into(), kind: 0, done: false }];
         if let Some(st) = rsvp { p.rsvp_of.insert("e".into(), st.into()); }
         p.sel = Some("e".into());
         p.details = Some(Details { id: "e".into(), rsvp: rsvp.map(String::from), ..Default::default() });
@@ -3545,6 +3560,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_calendar_range_keeps_selection_intent_without_showing_old_rows() {
+        let now = crate::recurrence::parse_local("2040-05-01T12:00:00").unwrap();
+        let mut page = Page::new(now.date(), now);
+        page.agenda = vec![AgendaRow { id: "old".into(), ..Default::default() }];
+        page.sel = Some("old".into());
+        page.begin_expansion();
+        assert!(page.loading && page.occs.is_empty() && page.agenda.is_empty());
+        assert_eq!(page.sel.as_deref(), Some("old"));
+    }
+
+    #[test]
     fn a_personal_calendar_editor_does_not_read_the_session_grants() {
         let start = "2026-12-01T10:00:00";
         let now = crate::recurrence::parse_local(start).unwrap();
@@ -3603,7 +3629,7 @@ mod tests {
 
     fn ev(id: &str, day: NaiveDate, h: u32, m: u32, mins: i64) -> Occ {
         let start = day.and_hms_opt(h, m, 0).unwrap();
-        Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start, end: start + Duration::minutes(mins), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false }
+        Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start, end: start + Duration::minutes(mins), all_day: false, calendar: "a".into(), location: "".into(), kind: 0, done: false }
     }
 
     fn prefs() -> CalPrefs {
@@ -4011,8 +4037,8 @@ mod tests {
 
     fn agenda_rows(days: usize) -> Vec<AgendaRow> {
         (0..days).flat_map(|i| [
-            AgendaRow { header: format!("Day {i}"), id: format!("h{i}"), title: format!("E{i}"), ..Default::default() },
-            AgendaRow { id: format!("x{i}"), title: format!("X{i}"), ..Default::default() },
+            AgendaRow { header: format!("Day {i}"), id: format!("h{i}"), title: format!("E{i}").into(), ..Default::default() },
+            AgendaRow { id: format!("x{i}"), title: format!("X{i}").into(), ..Default::default() },
         ]).collect()
     }
 
