@@ -50,6 +50,12 @@ fn stages_and_reconciles_a_hub_release() {
 }
 
 #[test]
+fn valid_latest_revokes_withdrawn_staging_but_feed_failures_preserve_it() {
+    run_cases("valid_latest_revokes_withdrawn_staging_but_feed_failures_preserve_it",
+        &["withdrawn", "withdrawn-current", "withdrawn-bad-download", "withdrawn-beta", "bad-feed", "offline"]);
+}
+
+#[test]
 fn approved_install_paths_verify_off_thread_without_network() {
     run_cases("approved_install_paths_verify_off_thread_without_network", &["restart", "startup", "tampered"]);
 }
@@ -71,14 +77,24 @@ fn run_cases(test: &str, cases: &[&str]) {
         std::fs::create_dir_all(&feed).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let hash = if case == "hash" { "0".repeat(64) } else { sha256_hex(PAYLOAD) };
-        let version = if case == "beta" { "99.0.0-beta.1" } else { VERSION_OFFERED };
+        let hash = if matches!(case, "hash" | "withdrawn-bad-download") {
+            "0".repeat(64)
+        } else { sha256_hex(PAYLOAD) };
+        let version = match case {
+            "beta" => "99.0.0-beta.1",
+            "withdrawn" | "withdrawn-bad-download" => "0.5.1",
+            "withdrawn-current" => "0.5.0",
+            "withdrawn-beta" => "0.5.3-beta.1",
+            _ => VERSION_OFFERED,
+        };
         let mut body = manifest(version, &hash, PAYLOAD.len() as u64 + u64::from(case == "size"));
         if case == "wrong-url" { body = body.replace("https://github.com/Kaan88/mdmail", "https://github.com/Kaan88/other"); }
         if case == "cap" { body.push_str(&"x".repeat(hub::FETCH_CAP as usize)); }
+        if case == "bad-feed" { body = "invalid manifest".into(); }
         std::fs::write(feed.join("hub.txt"), body).unwrap();
-        std::fs::write(feed.join(SETUP), PAYLOAD).unwrap();
-        let requests = if matches!(case, "wrong-url" | "cap" | "beta") { 1 } else { 2 };
+        let setup = format!("mdmail-Setup-{version}.exe");
+        std::fs::write(feed.join(&setup), PAYLOAD).unwrap();
+        let requests = if matches!(case, "wrong-url" | "cap" | "beta" | "withdrawn-current" | "withdrawn-beta" | "bad-feed" | "offline") { 1 } else { 2 };
         let server = std::thread::spawn(move || {
             for stream in listener.incoming().take(requests) {
                 let mut stream = stream.unwrap();
@@ -86,10 +102,14 @@ fn run_cases(test: &str, cases: &[&str]) {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let name = line.split_whitespace().nth(1).unwrap().strip_prefix('/').unwrap().to_owned();
-                assert!(matches!(name.as_str(), "hub.txt" | SETUP));
+                assert!(name == "hub.txt" || name == setup);
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                if case == "offline" {
+                    write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
                 }
                 let bytes = std::fs::read(feed.join(name)).unwrap();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
@@ -119,6 +139,10 @@ fn run_cases(test: &str, cases: &[&str]) {
 
 fn check_and_assert(case: &str) {
     assert!(!enabled(), "the test profile must never install");
+    if case.starts_with("withdrawn") || matches!(case, "bad-feed" | "offline") {
+        check_withdrawal(case);
+        return;
+    }
     let previous = match case {
         "superseded" => Some(stage("98.0.0", PAYLOAD, true)),
         "deferred-hash" => {
@@ -129,7 +153,7 @@ fn check_and_assert(case: &str) {
         }
         _ => None,
     };
-    run_check();
+    run_check(VERSION);
     if case == "beta" {
         assert_eq!(state().status, Status::UpToDate);
         assert!(Pending::load().is_none());
@@ -181,6 +205,43 @@ fn check_and_assert(case: &str) {
         ).unwrap();
         assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap().is_err(), tampered);
         if tampered { assert!(Pending::load().is_none()); }
+    }
+}
+
+fn check_withdrawal(case: &str) {
+    let old = stage("0.5.2", PAYLOAD, true);
+    let cached = manifest(&old.version, &old.sha256, PAYLOAD.len() as u64);
+    save_offer(cached.as_bytes()).unwrap();
+    assert!(matches_cached_offer(&old));
+
+    run_check("0.5.0");
+    if matches!(case, "offline" | "bad-feed") {
+        assert_eq!(Pending::load(), Some(old.clone()));
+        assert_eq!(state().status, Status::Ready);
+        assert!(matches_cached_offer(&old));
+        return;
+    }
+
+    assert!(!Path::new(&old.path).exists());
+    assert!(!matches_cached_offer(&old));
+    match case {
+        "withdrawn" => {
+            let replacement = Pending::load().unwrap();
+            assert_eq!(replacement.version, "0.5.1");
+            assert!(!replacement.approved);
+            assert!(matches_cached_offer(&replacement));
+            assert_eq!(state().status, Status::Ready);
+        }
+        "withdrawn-bad-download" => {
+            assert!(Pending::load().is_none());
+            assert_eq!(load_offer().unwrap().version.to_string(), "0.5.1");
+            assert!(matches!(state().status, Status::Error(_)));
+        }
+        _ => {
+            assert!(Pending::load().is_none());
+            assert!(!offer_file().exists());
+            assert_eq!(state().status, Status::UpToDate);
+        }
     }
 }
 

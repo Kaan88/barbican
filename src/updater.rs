@@ -197,69 +197,76 @@ pub fn check(manual: bool) {
     }
     set(Status::Checking, None, None);
     std::thread::spawn(|| {
-        run_check();
+        run_check(VERSION);
         *BUSY.lock().unwrap() = false;
         crate::ui::post::hop(|shell, cx| shell.refresh_update_settings(cx));
     });
 }
 
-fn run_check() {
-    discard_ineligible();
-    if let Err(e) = stage_offer() {
-        if let Some(pending) = Pending::load().filter(|p| p.eligible(VERSION)
-            && matches_cached_offer(p) && p.hash_matches(verify_package))
-        {
-            set(Status::Ready, Some(&pending.version), None);
-        } else {
-            set(Status::Error(e), None, None);
+fn run_check(current: &str) {
+    if let Some(p) = Pending::load().filter(|p| !p.eligible(current)) { p.discard(); }
+    let fetched = http().and_then(|client| {
+        let bytes = fetch_manifest(&client)?;
+        let offer = hub::parse(&bytes)?;
+        Ok((client, bytes, offer))
+    });
+    let (client, bytes, offer) = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            if let Some(p) = Pending::load().filter(|p| p.eligible(current)
+                && matches_cached_offer(p) && p.hash_matches(verify_package))
+            {
+                set(Status::Ready, Some(&p.version), None);
+            } else {
+                set(Status::Error(e), None, None);
+            }
+            return;
         }
+    };
+    let result = Version::parse(current).map_err(|e| e.to_string())
+        .and_then(|current| stage_offer(&client, &bytes, offer, &current));
+    if let Err(e) = result { set(Status::Error(e), None, None); }
+}
+
+fn clear_offer() -> Result<(), String> {
+    match std::fs::remove_file(offer_file()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-fn discard_ineligible() {
-    if let Some(pending) = Pending::load().filter(|p| !p.eligible(VERSION)) { pending.discard(); }
-}
-
-fn stage_offer() -> Result<(), String> {
-    let client = http()?;
-    let bytes = fetch_manifest(&client)?;
-    let offer = hub::parse(&bytes)?;
+fn stage_offer(client: &reqwest::blocking::Client, bytes: &[u8], offer: Offer, current: &Version) -> Result<(), String> {
     let kind = current_kind();
-    let current = Version::parse(VERSION).map_err(|e| e.to_string())?;
-    if offer.version.is_prerelease() {
-        // GitHub latest normally filters these. A beta can never displace a stable offer.
-        if let Some(p) = Pending::load().filter(|p| matches_cached_offer(p) && p.hash_matches(verify_package)) {
-            set(Status::Ready, Some(&p.version), None);
-        } else {
-            set(Status::UpToDate, None, None);
-        }
-        return Ok(());
-    }
-    if load_offer().is_some_and(|seen| offer.version < seen.version) {
-        return Err("The update information is older than what this computer has seen.".into());
-    }
+    let decision = decide(current, &offer.version, kind);
     let version = offer.version.to_string();
     let notes = offer.release_page();
     let mut pending = Pending::load();
-    if pending.as_ref().is_some_and(|p| !p.matches_offer(&offer, kind)) {
+    // A valid latest manifest is authoritative, including when GitHub falls back
+    // to an older release after the repository owner withdraws a newer one.
+    if pending.as_ref().is_some_and(|p| decision != Decision::Install || !p.matches_offer(&offer, kind)) {
         pending.take().unwrap().discard();
+        clear_offer()?;
     }
-    // Save the latest accepted offer before staging. A superseded package cannot
-    // use its old approval if the app exits during the replacement download.
-    save_offer(&bytes).map_err(|e| e.to_string())?;
-    if let Some(p) = pending {
-        if p.hash_matches(verify_package) {
-            set(Status::Ready, Some(&version), Some(&notes));
-            return Ok(());
+    match decision {
+        Decision::UpToDate | Decision::Notify => {
+            clear_offer()?;
+            let status = if decision == Decision::Notify { Status::Available } else { Status::UpToDate };
+            set(status, Some(&version), Some(&notes));
         }
-        p.discard();
-    }
-    match decide(&current, &offer.version, kind) {
-        Decision::UpToDate => set(Status::UpToDate, Some(&version), Some(&notes)),
-        Decision::Notify => set(Status::Available, Some(&version), Some(&notes)),
         Decision::Install => {
+            // Persist the new offer before staging, so a withdrawn approval
+            // cannot survive an interrupted or failed replacement download.
+            save_offer(bytes).map_err(|e| e.to_string())?;
+            if let Some(p) = pending {
+                if p.hash_matches(verify_package) {
+                    set(Status::Ready, Some(&version), Some(&notes));
+                    return Ok(());
+                }
+                p.discard();
+            }
             set(Status::Downloading(0), Some(&version), Some(&notes));
-            let path = download(&client, &offer.asset, &updates_dir(), &version, kind,
+            let path = download(client, &offer.asset, &updates_dir(), &version, kind,
                 |p| set(Status::Downloading(p), None, None))?;
             Pending {
                 version: version.clone(), channel: CHANNEL.into(), path: path.display().to_string(),
