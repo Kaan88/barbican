@@ -439,6 +439,10 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
     }
     if let Some(s) = &r.self_sent {
         if let Some(i) = reply_identity(ids, std::slice::from_ref(s)) { return Some((i, None)); }
+        if !ids.is_empty() && r.other_addresses.iter().any(|address| address.eq_ignore_ascii_case(s.trim())) {
+            let i = catch_all_identity(&emails, std::slice::from_ref(s)).map_or(0, |(idx, _)| idx);
+            return Some((i, None));
+        }
     }
     if let Some(i) = reply_identity(ids, &r.recipients) { return Some((i, None)); }
     if auto && !r.forward && match_mode == "domain" {
@@ -677,7 +681,7 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
             let sender = m["from"][0]["email"].as_str().unwrap_or("").to_string();
             let all: Vec<Value> = ["to", "cc", "bcc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default()).collect();
             ReplyFrom {
-                self_sent: mine.iter().any(|a| a.eq_ignore_ascii_case(&sender)).then_some(sender),
+                self_sent: mine.iter().chain(&other_addresses).any(|a| a.eq_ignore_ascii_case(sender.trim())).then_some(sender),
                 recipients: all.iter().filter_map(|x| x["email"].as_str().map(String::from)).collect(),
                 delivered: delivery_addresses(m),
                 other_addresses,
@@ -1749,6 +1753,16 @@ line two"), "{t:?}");
         };
         assert_eq!(opening(&row).to, "sender@example.test, active-extra@example.test");
         assert_eq!(opening("message").to, "sender@example.test, source-extra@example.test");
+    }
+
+    #[test]
+    fn a_listed_self_sent_subaddress_selects_the_sender_over_my_identity_in_to() {
+        let ids = [json!({"email":"other@example.org"}), json!({"email":"me@example.net"})];
+        let message = json!({"from":[{"email":"Me+tag@example.net"}],"to":[{"email":"other@example.org"}]});
+        for kind in [ComposeKind::Reply, ComposeKind::Forward] {
+            let opening = start_with_other_addresses(kind, Some(&message), "me@example.net", &["me@example.net".into()], vec!["me+tag@example.net".into()]);
+            assert_eq!(resolve_reply_identity(&ids, &opening.reply, false, ""), Some((1, None)));
+        }
     }
 
     #[test]

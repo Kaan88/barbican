@@ -248,6 +248,7 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let values = [&field.a, &field.b, &field.c, &field.d, &field.e];
     let before = [&old.a, &old.b, &old.c, &old.d, &old.e];
     let mut parts = address.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
+    let has_street = !crate::vcard::address_parts(&Value::Object(address.clone())).0.trim().is_empty();
     let full_only = !old.a.trim().is_empty() && before[1..].iter().all(|v| v.is_empty())
         && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
         && !parts.iter().any(|p| p["kind"] == "name")
@@ -278,7 +279,7 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         }
         address.insert("components".into(), json!(parts));
     }
-    if edited {
+    if edited && (has_street || full_only || !field.a.trim().is_empty()) {
         address.remove("full");
         address.remove("fullAddress");
     }
@@ -1261,6 +1262,18 @@ mod tests {
         assert_eq!(Value::Object(patch), json!({
             "addresses/postal/street":"New Road","addresses/postal/full":null,"addresses/postal/fullAddress":null
         }));
+    }
+
+    #[test]
+    fn editing_locality_keeps_the_only_copy_of_the_street_in_full() {
+        let original = json!({"addresses":{"postal":{
+            "locality":"Paris","full":"14 Old Road, Paris","fullAddress":"14 Old Road, Paris"
+        }}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.iter_mut().find(|f| f.section == "address").unwrap().b = "Lyon".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(Value::Object(patch), json!({"addresses/postal/locality":"Lyon"}));
     }
 
     #[test]
