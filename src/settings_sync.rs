@@ -200,7 +200,9 @@ pub fn validate(raw: &Map<String, Value>) -> Map<String, Value> {
     for (k, v) in raw {
         let Some(kind) = kinds().get(k.as_str()).filter(|_| !denied(k)) else { continue };
         if k == crate::other_addresses::KEY {
-            if let Some(list) = crate::other_addresses::checked(v) { out.insert(k.clone(), list); }
+            if v.is_null() || fits(kind, v) {
+                if let Some(list) = crate::other_addresses::checked_synced(v) { out.insert(k.clone(), list); }
+            }
         } else if v.is_null() || fits(kind, v) { out.insert(k.clone(), v.clone()); }
     }
     out
@@ -260,6 +262,17 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
     out
 }
 
+/// Review changes to individual addresses against the last list both devices saw.
+fn merge_other_addresses(base: Option<&Value>, local: Option<&Value>, remote: Option<&Value>) -> Value {
+    fn entries(value: Option<&Value>) -> &[Value] {
+        value.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    }
+    let (base, local, remote) = (entries(base), entries(local), entries(remote));
+    let merged: Vec<_> = remote.iter().filter(|entry| !base.contains(entry) || local.contains(entry))
+        .chain(local.iter().filter(|entry| !base.contains(entry) && !remote.contains(entry))).collect();
+    if merged.is_empty() { Value::Null } else { json!(merged) }
+}
+
 /// Merge against the last server values shared with this login. The manifest timestamp
 /// breaks ties only when both sides changed the same key.
 fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &mut Map<String, Value>, common: &mut Map<String, Value>, server_ms: i64, acct: &str, owner: &str, keep_cross: bool) -> Vec<String> {
@@ -286,6 +299,12 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
         };
         let remote_value = remote.unwrap_or(&Value::Null);
         let previous = common.insert(k.clone(), remote_value.clone());
+        if k == crate::other_addresses::KEY && dirty.contains_key(k) {
+            let merged = merge_other_addresses(previous.as_ref(), local, remote);
+            if &merged == remote_value { dirty.remove(k); }
+            if store_login_list(prefs, k, color_login(owner), merged) { changed.push(k.clone()); }
+            continue;
+        }
         if let Some(edited) = dirty.get(k).and_then(Value::as_i64) {
             // Older clients saved no baseline. Keep their pending changes until we
             // can compare this key, unless both devices already agree.
@@ -550,7 +569,12 @@ impl DeviceState {
     fn merge_remote(&mut self, prefs: &mut Map<String, Value>, manifest: &Manifest, settings: &Map<String, Value>,
         acct: &str, owner: &str, keep_cross: bool) -> bool {
         if self.base.as_deref() == Some(&manifest.updated) && self.base_generation.as_deref() == Some(&manifest.gen) {
-            return false;
+            // An older build could mark this manifest as seen while dropping the entire list.
+            let key = crate::other_addresses::KEY;
+            if self.common.contains_key(key) { return false; }
+            let Some(addresses) = settings.get(key) else { return false; };
+            let missing = Map::from_iter([(key.to_string(), addresses.clone())]);
+            return !merge(prefs, &missing, &mut self.dirty, &mut self.common, manifest.updated_ms, acct, owner, keep_cross).is_empty();
         }
         let changed = !merge(prefs, settings, &mut self.dirty, &mut self.common, manifest.updated_ms, acct, owner, keep_cross).is_empty();
         self.base = Some(manifest.updated.clone());
@@ -1670,6 +1694,31 @@ mod tests {
         assert_eq!(view(&prefs, Some("A"))[crate::tags::KEY], a);
         merge(&mut prefs, &obj(json!({"emailKeywords": null})), &mut Map::new(), &mut Map::new(), 0, "wire", "B", false);
         assert_eq!(blob_for(&prefs, "wire", "A")[crate::tags::KEY], a);
+    }
+
+    #[test]
+    fn malformed_synced_addresses_keep_valid_entries_and_merge_on_the_next_local_edit() {
+        let key = crate::other_addresses::KEY;
+        let owner = crate::login_store::account_scope("login-a", "jmap-a");
+        let date = "2026-11-25T10:00:00.000Z";
+        let later = "2026-11-25T10:01:00.000Z";
+        let wire = obj(json!({(key):[" Existing@Example.test ",17,"bad address","remove@example.test"]}));
+        let (parts, manifest) = encode(&wire, date, "ab").unwrap();
+        let (mut prefs, mut device) = (Map::new(), state(Some(&owner), Some(date)));
+        device.base_generation = Some("ab".into()); // persisted by an older build that skipped this key
+        let remote = decode(&meta_of(&parts, &manifest));
+        assert!(device.settle(&mut prefs, &owner, "wire", Ok(remote), false).changed);
+        assert_eq!(crate::other_addresses::from_prefs(&prefs, "login-a"), ["existing@example.test", "remove@example.test"]);
+
+        let edited = json!(["existing@example.test","local@example.test"]);
+        assert!(store_login_list(&mut prefs, key, "login-a", edited));
+        assert!(device.saved(&prefs, ms_of(later).unwrap() + 1).dirty);
+        let wire = obj(json!({(key):["existing@example.test","remove@example.test",false,"remote@example.test"]}));
+        let (parts, manifest) = encode(&wire, later, "ac").unwrap();
+        let push = device.prepare(&mut prefs, &owner, "wire", &decode(&meta_of(&parts, &manifest)),
+            ms_of(later).unwrap() + 2, false).unwrap();
+        assert_eq!(push.blob[key], json!(["existing@example.test","remote@example.test","local@example.test"]));
+        assert!(push.sent.contains_key(key));
     }
 
     #[test]

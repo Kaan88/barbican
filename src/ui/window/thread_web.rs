@@ -257,7 +257,11 @@ impl Shell {
         let id = c.cards[i].id.clone();
         let Some(m) = self.card_message(&id) else { return };
         let (me, _) = self.compose_login();
-        let (to, cc) = crate::compose::reply_all_recipients(&m, &me, &self.me());
+        let active = self.rec_account();
+        let login = crate::other_addresses::login_for_message(&id, &active);
+        let mut own = crate::identity_addresses();
+        own.extend(crate::other_addresses::for_login(login));
+        let (to, cc) = crate::compose::reply_all_recipients(&m, &me, &own);
         let names: Vec<String> = to.iter().chain(&cc).map(|(n, e)| if n.trim().is_empty() { e.clone() } else { n.trim().to_string() }).collect();
         self.reader.quick_who = say_names(&names);
     }

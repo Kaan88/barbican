@@ -440,20 +440,19 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
     if let Some(s) = &r.self_sent {
         if let Some(i) = reply_identity(ids, std::slice::from_ref(s)) { return Some((i, None)); }
     }
-    let eligible = |address: &String| {
-        let address = address.trim().to_lowercase();
-        !r.other_addresses.contains(&address) || emails.contains(&address)
-    };
-    let recipients: Vec<_> = r.recipients.iter().filter(|a| eligible(a)).cloned().collect();
-    let delivered: Vec<_> = r.delivered.iter().filter(|a| eligible(a)).cloned().collect();
-    if let Some(i) = reply_identity(ids, &recipients) { return Some((i, None)); }
+    if let Some(i) = reply_identity(ids, &r.recipients) { return Some((i, None)); }
     if auto && !r.forward && match_mode == "domain" {
-        if let Some((i, email)) = catch_all_identity(&emails, &recipients).or_else(|| catch_all_identity(&emails, &delivered)) {
-            let name = r.names.iter().find(|(e, _)| *e == email.to_lowercase()).map(|(_, n)| n.clone()).unwrap_or_default();
+        if let Some((i, email)) = catch_all_identity(&emails, &r.recipients).or_else(|| catch_all_identity(&emails, &r.delivered)) {
+            let normalized = email.to_lowercase();
+            if r.other_addresses.contains(&normalized) {
+                let mapped = reply_identity(ids, std::slice::from_ref(&email)).unwrap_or(i);
+                return Some((mapped, None));
+            }
+            let name = r.names.iter().find(|(e, _)| *e == normalized).map(|(_, n)| n.clone()).unwrap_or_default();
             return Some((i, Some((name, email))));
         }
     }
-    reply_identity(ids, &delivered).map(|i| (i, None))
+    reply_identity(ids, &r.delivered).map(|i| (i, None))
 }
 
 /// Take the identities just read for the composing account (`username`, `base`: the
@@ -1732,6 +1731,43 @@ line two"), "{t:?}");
     }
 
     #[test]
+    fn unified_reply_all_uses_other_addresses_from_the_messages_login() {
+        let active = "active-login";
+        let source = "source-login";
+        let prefs = json!({(crate::other_addresses::KEY): {
+            (active): ["active-extra@example.test"], (source): ["source-extra@example.test"]
+        }});
+        let m = json!({"from":[{"email":"sender@example.test"}],"to":[
+            {"email":"active-extra@example.test"}, {"email":"source-extra@example.test"}
+        ]});
+        let prefs = prefs.as_object().unwrap();
+        let row = crate::unified::row_id(source, Some("shared"), "message");
+        let opening = |id| {
+            let login = crate::other_addresses::login_for_message(id, active);
+            let own = crate::other_addresses::from_prefs(prefs, login);
+            start_with_other_addresses(ComposeKind::ReplyAll, Some(&m), "active@example.test", &[], own)
+        };
+        assert_eq!(opening(&row).to, "sender@example.test, active-extra@example.test");
+        assert_eq!(opening("message").to, "sender@example.test, source-extra@example.test");
+    }
+
+    #[test]
+    fn listed_subaddresses_and_catchalls_select_the_mapped_sending_identity() {
+        let identities = vec![
+            json!({"email":"default@default.test"}),
+            json!({"email":"first@work.test"}),
+            json!({"email":"team@work.test"}),
+        ];
+        for (address, expected) in [("team+list@work.test", 2), ("catchall@work.test", 1)] {
+            for delivered in [false, true] {
+                let mut r = ReplyFrom { other_addresses: vec![address.into()], ..Default::default() };
+                if delivered { r.delivered.push(address.into()); } else { r.recipients.push(address.into()); }
+                assert_eq!(resolve_reply_identity(&identities, &r, true, "domain"), Some((expected, None)));
+            }
+        }
+    }
+
+    #[test]
     fn other_addresses_match_the_sender_and_recipients_without_changing_from() {
         let me = "me@server.test";
         let other = "personal@example.com";
@@ -1745,12 +1781,12 @@ line two"), "{t:?}");
         let reply = start_with_other_addresses(ComposeKind::ReplyAll, Some(&m), me, &sending, vec![other.into()]);
         assert_eq!(reply.to, "redirect@else.test, someone@else.test");
         // The other address shares an identity's domain, but must not become a catch-all From.
-        assert_eq!(resolve_reply_identity(&identities, &reply.reply, true, "domain"), None);
+        assert_eq!(resolve_reply_identity(&identities, &reply.reply, true, "domain"), Some((1, None)));
         let mut delivery = m.clone();
         delivery["to"] = json!([{"email":"someone@else.test"}]);
         delivery["headers"] = json!([{"name":"Delivered-To","value":other}]);
         let delivered = start_with_other_addresses(ComposeKind::ReplyAll, Some(&delivery), me, &sending, vec![other.into()]);
-        assert_eq!(resolve_reply_identity(&identities, &delivered.reply, true, "domain"), None);
+        assert_eq!(resolve_reply_identity(&identities, &delivered.reply, true, "domain"), Some((1, None)));
         assert_eq!(set_ordered_identities(&identities, &reply.reply), (0, None));
         assert_eq!(from_list(), original_from_list);
 
