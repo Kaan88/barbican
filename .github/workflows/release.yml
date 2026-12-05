@@ -14,19 +14,16 @@
 # is what Hub's releases/latest finds; tags with a suffix (v1.2.0-beta.1) make a pre-release, which
 # Hub never sees. Never a draft: Hub cannot see drafts. Tags are v<version>.
 #
-# Secrets / variables (all optional; without them the build still works, unsigned):
-#   secrets.MDMAIL_UPDATE_SIGNING_KEY   base64 Ed25519 seed for the update manifest
-#                                         (make one: cargo run --example release_manifest -- keygen)
+# Signed in-app updates (see docs/RELEASING.md):
+#   secrets.MDMAIL_UPDATE_SIGNING_KEY   base64 Ed25519 seed for the manifest
 #   vars.MDMAIL_UPDATE_PUBKEY           matching public key, built into the app
-#   vars.MDMAIL_UPDATE_FEED             manifest URL with {channel}, e.g.
-#                                         https://updates.example.org/{channel}.json
-#                                         (the release assets of a private repo are not public:
-#                                         mirror <channel>.json(.sig) somewhere the app can reach)
-#   vars.MDMAIL_UPDATE_ASSET_BASE       public base URL the packages are mirrored to, as
-#                                         <base>/<tag>/<file> (required for updates while
-#                                         the repo is private: release assets 404 without a token)
-#                                         Manifests expire after 180 days: release, or re-run
-#                                         the manifest tool, more often than that.
+#   vars.MDMAIL_UPDATE_FEED             public manifest URL with {channel}, usually
+#                                         https://github.com/Kaan88/mdmail/releases/latest/download/{channel}.json
+#   vars.MDMAIL_UPDATE_ASSET_BASE       optional package mirror at <base>/<tag>/<file>;
+#                                         defaults to this public release's asset URLs
+# Signed manifests expire after 180 days. Set the signing key, public key and feed together.
+#
+# Optional release settings:
 #   vars.MDMAIL_RELEASES_URL            page "Download" opens
 #   vars.BUILD_MSI                        "true" builds the MSI too (on hold; a failing MSI never
 #                                         fails the release)
@@ -91,7 +88,7 @@ jobs:
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
           $i = (Get-Item target\release\mdmail.exe).VersionInfo
           Write-Host "ProductVersion $($i.ProductVersion), FileVersion $($i.FileVersion)"
-          if ($i.ProductVersion -ne $v) { throw "mdmail.exe has no version resource, or not $v (is rc.exe on the runner?)" }
+          if ($i.ProductVersion -ne $v -or $i.FileVersion -ne $v) { throw "mdmail.exe has no version resource, or not $v (is rc.exe on the runner?)" }
       - name: Sign mdmail.exe (hook)
         if: env.HAS_CERT == 'true'
         env:
@@ -174,7 +171,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang file libfuse2 hunspell
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev file libfuse2
       - name: Version from the tag
         run: |
           v="${GITHUB_REF_NAME#v}"
@@ -232,15 +229,10 @@ jobs:
           ASSET_BASE: ${{ vars.MDMAIL_UPDATE_ASSET_BASE }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev pkg-config
-          # The repo is private, so its release assets are not downloadable without a token:
-          # set vars.MDMAIL_UPDATE_ASSET_BASE to the public mirror the packages are copied to
-          # (one folder per tag). Without it the manifest points at the release, which only
-          # works once the repo or a mirror is public.
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
+          # Public release assets are the default. Set ASSET_BASE only when using a mirror.
           if [ -n "${ASSET_BASE}" ]; then base="${ASSET_BASE%/}/${GITHUB_REF_NAME}"
-          else
-            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-            echo "::warning::MDMAIL_UPDATE_ASSET_BASE not set: update downloads will 404 while the repository is private"
+          else base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           fi
           notes="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
           cargo run --release --example release_manifest -- "${GITHUB_REF_NAME}" dist "$base" "$notes"

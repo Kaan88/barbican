@@ -201,6 +201,16 @@ fn https_only(u: &str) -> String {
     if u.starts_with("https://") && !u.chars().any(|c| c.is_whitespace() || c.is_control()) { u.into() } else { String::new() }
 }
 
+fn asset_url_allowed(url: &str) -> bool {
+    // The loopback integration test uses HTTP on its scratch feed. Release builds
+    // only accept HTTPS asset URLs, including when automation overrides the feed.
+    #[cfg(test)]
+    if crate::automation::enabled() && url.starts_with("http://127.0.0.1:") {
+        return reqwest::Url::parse(url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"));
+    }
+    !https_only(url).is_empty()
+}
+
 /// Verify the signature over the exact bytes, then read them. Nothing unsigned is trusted.
 pub fn verify_manifest(bytes: &[u8], sig_b64: &str, pubkey_b64: &str, channel: &str) -> Result<Manifest, String> {
     use base64::Engine;
@@ -222,8 +232,9 @@ pub fn verify_manifest(bytes: &[u8], sig_b64: &str, pubkey_b64: &str, channel: &
             let sha = a["sha256"].as_str().unwrap_or("").to_lowercase();
             if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) { continue; }
             let url = a["url"].as_str().unwrap_or("");
-            if https_only(url).is_empty() { continue; }
-            assets.push((k.clone(), Asset { url: url.into(), sha256: sha, size: a["size"].as_u64().unwrap_or(0) }));
+            if !asset_url_allowed(url) { continue; }
+            let Some(size) = a["size"].as_u64() else { continue };
+            assets.push((k.clone(), Asset { url: url.into(), sha256: sha, size }));
         }
     }
     Ok(Manifest {
@@ -330,19 +341,21 @@ pub fn decide(current: &Version, latest: &Version, channel: &str, kind: Kind) ->
 
 /// Check the feed (background thread), then download when this install can replace itself.
 pub fn check(manual: bool) {
+    if !enabled() || (!manual && !auto_check()) { return; }
     {
         let mut b = BUSY.lock().unwrap();
         if *b { return; }
         *b = true;
     }
-    std::thread::spawn(move || {
-        run_check(manual);
+    set(Status::Checking, None, None);
+    std::thread::spawn(|| {
+        run_check();
         *BUSY.lock().unwrap() = false;
+        crate::ui::post::hop(|shell, cx| shell.refresh_update_settings(cx));
     });
 }
 
-fn run_check(_manual: bool) {
-    let Some((feed, key)) = config() else { set(Status::Off, None, None); return };
+fn run_check() {
     // a verified download already waits: nothing to do
     if let Some(p) = Pending::load() {
         if Version::parse(&p.version).is_some_and(|v| v > Version::parse(VERSION).unwrap()) && Path::new(&p.path).exists() {
@@ -350,7 +363,7 @@ fn run_check(_manual: bool) {
             return;
         }
     }
-    set(Status::Checking, None, None);
+    let Some((feed, key)) = config() else { set(Status::Off, None, None); return };
     let ch = channel();
     let res = (|| -> Result<(), String> {
         let c = http()?;
@@ -415,13 +428,13 @@ pub fn download(c: &reqwest::blocking::Client, a: &Asset, dir: &Path, version: &
         h.update(&buf[..n]);
         f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         got += n as u64;
-        if a.size > 0 && got > a.size { break; }
+        if got > a.size { break; }
         let p = (got * 100 / total).min(100) as u8;
         if p != last { last = p; progress(p); }
     }
     drop(f);
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if hex != a.sha256 || (a.size > 0 && got != a.size) {
+    if hex != a.sha256 || got != a.size {
         let _ = std::fs::remove_file(&part);
         return Err("The download does not match the signed manifest.".into());
     }
@@ -534,8 +547,12 @@ pub fn on_start() -> bool {
         }
         StartAction::Install => {
             let p = p.unwrap();
-            Pending::clear();
-            match install(&p) { Ok(()) => true, Err(e) => { set(Status::Error(e), None, None); false } }
+            let version = p.version.clone();
+            match launch_pending(p) {
+                Ok(()) => true,
+                Err(e) if e == SETUP_RUNNING => { set(Status::Ready, Some(&version), None); false }
+                Err(e) => { set(Status::Error(e), None, None); false }
+            }
         }
     }
 }
@@ -548,8 +565,40 @@ pub fn install_now() -> Result<(), String> {
         Pending::clear();
         return Err("The downloaded update is gone or was changed. Check again.".into());
     }
-    Pending::clear();
-    install(&p)
+    launch_pending(p)
+}
+
+const SETUP_RUNNING: &str = "mdmail Setup is already running. Try again after it finishes.";
+
+#[cfg(windows)]
+fn setup_in_progress() -> bool {
+    use windows::core::{w, HRESULT};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    // Inno Setup creates these for both Hub and direct installs. Access denied also
+    // means we cannot safely assume that another session is idle.
+    [w!("mdmailSetup"), w!(r"Global\mdmailSetup")].into_iter().any(|name| unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
+            Ok(handle) => { let _ = CloseHandle(handle); true }
+            Err(e) => e.code() != HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+        }
+    })
+}
+
+fn launch_pending(mut pending: Pending) -> Result<(), String> {
+    if !enabled() { return Err(NOT_THIS_PROFILE.into()); }
+    #[cfg(windows)]
+    if matches!(pending.kind.as_str(), "Inno" | "Msi") && setup_in_progress() {
+        return Err(SETUP_RUNNING.into());
+    }
+    // Consume the one-time approval before starting the helper. Keep the verified package
+    // available for a retry if the helper defers to Hub, times out or setup fails.
+    if pending.approved {
+        pending.approved = false;
+        pending.save()?;
+    }
+    install(&pending)
 }
 
 /// The installer helper: waits until this mdmail (`MDMAIL_PID`) has exited so no file is
@@ -557,14 +606,16 @@ pub fn install_now() -> Result<(), String> {
 /// the old one when the install failed or was cancelled; a reboot-required result 3010 also
 /// relaunches). It never ends the app itself: mdmail writes the open draft on quit (up to 15 s,
 /// `quit_saving_draft`) and a kill would lose it, so when the process is still there after 120 s
-/// the helper exits 1, without installing and without a relaunch. The app keeps running; nothing
-/// is pending by then (`install_now` and `on_start` clear it before starting this helper), so the
-/// next check downloads the update again. The paths come in as environment variables, never
-/// spliced into the script, so nothing in them is run as a command.
+/// the helper exits 1, and the verified package remains ready to retry. Before launching the
+/// installer, the helper checks again for concurrent Inno Setup. Paths come in as environment
+/// variables and are never spliced into the script.
 pub const MSI_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
 if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { \
 Wait-Process -Id ([int]$env:MDMAIL_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
 if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
+foreach ($name in @('mdmailSetup', 'Global\\mdmailSetup')) { \
+$mutex = $null; try { if ([Threading.Mutex]::TryOpenExisting($name, [Security.AccessControl.MutexRights]::Synchronize, [ref]$mutex)) { $mutex.Dispose(); exit 2 } } \
+catch { exit 2 } }; \
 $p = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', ('\"' + $env:MDMAIL_MSI + '\"'), '/passive', '/norestart') -Wait -PassThru; \
 Start-Process -FilePath $env:MDMAIL_EXE";
 
@@ -572,14 +623,17 @@ Start-Process -FilePath $env:MDMAIL_EXE";
 /// exit, runs `MDMAIL_SETUP` silently (no window, no restart; /CLOSEAPPLICATIONS for any other
 /// copy of the program still open), then starts `MDMAIL_EXE` again, the new program or the old
 /// one when the setup failed. It never ends the app either: still running after 120 s means exit 1
-/// and no install, so the draft mdmail is saving is not lost; the pending download is already
-/// cleared, so the next check fetches the update again. The setup's own [Run] entry is skipped
+/// and no install, so the draft mdmail is saving is not lost. The helper checks again for
+/// concurrent Inno Setup after mdmail exits. The setup's own [Run] entry is skipped
 /// when silent, so mdmail starts once. No path is spliced into the script: the arguments are
 /// fixed, the paths are environment variables.
 pub const INNO_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
 if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { \
 Wait-Process -Id ([int]$env:MDMAIL_PID) -Timeout 120 -ErrorAction SilentlyContinue; \
 if (Get-Process -Id ([int]$env:MDMAIL_PID) -ErrorAction SilentlyContinue) { exit 1 } }; \
+foreach ($name in @('mdmailSetup', 'Global\\mdmailSetup')) { \
+$mutex = $null; try { if ([Threading.Mutex]::TryOpenExisting($name, [Security.AccessControl.MutexRights]::Synchronize, [ref]$mutex)) { $mutex.Dispose(); exit 2 } } \
+catch { exit 2 } }; \
 $p = Start-Process -FilePath $env:MDMAIL_SETUP -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS') -Wait -PassThru; \
 Start-Process -FilePath $env:MDMAIL_EXE";
 
@@ -662,7 +716,7 @@ pub fn status_text(s: &State, kind: Kind) -> String {
         Status::Checking => "Checking for updates…".into(),
         Status::UpToDate => "You have the latest version.".into(),
         Status::Downloading(p) => format!("Downloading version {v}… {p}%"),
-        Status::Ready => format!("Version {v} is ready. It installs when you restart mdmail, or restart now."),
+        Status::Ready => format!("Version {v} is ready to install."),
         Status::Available => match kind {
             Kind::Deb => format!("Version {v} is available. Your package manager installs it."),
             Kind::Dev => format!("Version {v} is available. This development build does not update itself."),
@@ -980,3 +1034,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod loopback_test;

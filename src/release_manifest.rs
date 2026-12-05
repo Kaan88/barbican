@@ -94,6 +94,10 @@ pub fn public_key(seed_b64: &str) -> Result<String, String> {
     Ok(b64.encode(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes()))
 }
 
+// Fixed public test fixture. Never use it for a release.
+#[cfg(test)]
+pub(crate) const TEST_SIGNING_SEED: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,7 +146,7 @@ mod tests {
     /// beats the last beta.
     #[test]
     fn stable_release_reaches_beta_channel() {
-        let seed = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+        let seed = TEST_SIGNING_SEED;
         let pk = public_key(seed).unwrap();
         for ch in channels_for("v1.2.0") {
             let body = build("v1.2.0", ch, "https://example.org/r", &[]);
@@ -157,7 +161,7 @@ mod tests {
 
     #[test]
     fn built_manifest_verifies_in_updater() {
-        let seed = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+        let seed = TEST_SIGNING_SEED;
         let pk = public_key(seed).unwrap();
         let sha = "ab".repeat(32);
         let assets = vec![ReleaseAsset { key: "windows-x86_64-msi".into(), url: "https://example.org/b.msi".into(), sha256: sha.clone(), size: 7 }];

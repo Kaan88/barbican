@@ -114,9 +114,21 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
         updater::Status::Available if !matches!(kind, updater::Kind::Dev) => ("Download", "desktop.update.download"),
         _ => ("Check now", "desktop.update.check"),
     };
-    let mut r = row("button", button, "Updates", &format!("mdmail {} · {}", updater::VERSION, updater::status_text(&st, kind)));
+    let ready = st.status == updater::Status::Ready;
+    let approved = ready && updater::Pending::load().is_some_and(|p| p.approved);
+    let status = if approved {
+        format!("Version {} will install the next time you start mdmail.", st.target)
+    } else {
+        updater::status_text(&st, kind)
+    };
+    let mut r = row("button", button, "Updates", &format!("mdmail {} · {status}", updater::VERSION));
     r.text = s(label);
     out.push(r);
+    if ready && !approved {
+        let mut later = row("button", "desktop.update.later", "Install on next start", "");
+        later.text = s("Install next time");
+        out.push(later);
+    }
     let mut ch = row("select", "desktop.updateChannel", "Update channel", "Beta versions come earlier and can have more problems.");
     ch.options = vec![s("Stable"), s("Beta")];
     ch.index = p.int("desktop.updateChannel", 0).clamp(0, 1) as i32;
@@ -134,7 +146,7 @@ pub fn setting_changed(key: &str, on: bool, by_user: bool) -> Result<(), String>
             let plan = platform::autostart_plan(on, &platform::launcher_path());
             platform::apply_autostart(&plan, by_user)?;
         }
-        "desktop.updateChannel" | "desktop.autoUpdate" if on && updater::enabled() => updater::check(true),
+        "desktop.updateChannel" | "desktop.autoUpdate" if on => updater::check(false),
         _ => {}
     }
     Ok(())

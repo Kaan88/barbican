@@ -32,6 +32,8 @@ pub enum Timer {
     ServerWrite,
     /// The open composer's autosave tick (`autosave::TICK`).
     Autosave,
+    /// Automatically check the signed update feed.
+    Updates,
     /// The reminder runner's next tick (`reminders::Tick::wake_ms`).
     Reminders,
     /// The open message marked read once it has been open for the "Mark as read" delay
@@ -86,7 +88,7 @@ fn sign_in_ignores_a_domain_prefix_typed_during_the_pause() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 25] = [Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 26] = [Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -100,6 +102,7 @@ impl Timer {
             Timer::SigninDiscovery => "mdmail.signin-discovery",
             Timer::ServerWrite => "mdmail.server-write",
             Timer::Autosave => "mdmail.autosave",
+            Timer::Updates => "mdmail.updates",
             Timer::Reminders => "mdmail.reminders",
             Timer::MarkRead => "mdmail.mark-read",
             Timer::ConvMark => "mdmail.conv-mark",
@@ -132,6 +135,7 @@ impl Timer {
             Timer::SigninDiscovery => Duration::from_millis(800),
             Timer::ServerWrite => Duration::from_millis(900),
             Timer::Autosave => crate::autosave::TICK,
+            Timer::Updates => crate::updater::CHECK_EVERY,
             Timer::Reminders => Duration::from_secs(60),
             // the caller names the delay (the setting); this is the "after 3 seconds" choice
             Timer::MarkRead => Duration::from_secs(3),
@@ -161,7 +165,7 @@ impl Timer {
         match self {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
-            Timer::Autosave => Policy::Repeat,
+            Timer::Autosave | Timer::Updates => Policy::Repeat,
             Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
         }
     }
