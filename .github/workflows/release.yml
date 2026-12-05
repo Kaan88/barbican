@@ -156,7 +156,7 @@ jobs:
           Copy-Item target\release\mdmail.exe $d
           Set-Content -NoNewline -Encoding ascii "$d\install-kind" "zip"
           Compress-Archive -Path "$d\*" -DestinationPath "dist\mdmail-$v-windows-x86_64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/*
@@ -198,7 +198,7 @@ jobs:
             --icon-file packaging/icons/mdmail-256.png \
             --icon-filename mdmail \
             --output appimage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/*
