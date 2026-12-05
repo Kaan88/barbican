@@ -16,9 +16,11 @@ partial, 54 deferred and 59 wont-do.
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
    existing hardware input guard [AI-M13].
-3. **Packaging and updater (M).** The signed updater has a loopback test through verified download
-   and pending approval [G-088]. The owner still needs to run the release workflow and verify an
-   actual install and Hub's quit signal [G-087, G-088]. See [RELEASING.md](docs/RELEASING.md).
+3. **Packaging and updater (M).** The keyless updater reads stable releases from Hub's `hub.txt`.
+   Loopback tests cover verified downloads, pending approval and withdrawn releases [G-088].
+   To release, add the `## 0.5.0` heading and notes to the changelog and push the `v0.5.0` tag.
+   The actual install and Hub's quit signal are post-release checks [G-087, G-088].
+   See [RELEASING.md](docs/RELEASING.md).
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].

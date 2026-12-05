@@ -404,6 +404,13 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(crate) fn finish_update_install(&mut self, cx: &mut Cx<'_, Msg>, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.quit(cx),
+            Err(e) => { self.status = e; self.refresh_update_settings(cx); }
+        }
+    }
+
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "about") {
             page.load();
@@ -717,10 +724,8 @@ impl Shell {
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
-                match crate::updater::install_now() {
-                    Ok(()) => self.quit(cx),
-                    Err(e) => { self.status = e; self.refresh_update_settings(cx); }
-                }
+                if let Err(e) = crate::updater::install_now() { self.status = e; }
+                self.refresh_update_settings(cx);
             }
             k if k.starts_with("server.") => {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));

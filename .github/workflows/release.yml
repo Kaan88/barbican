@@ -4,35 +4,9 @@
 #   Windows: per-user Inno Setup installer (packaging/inno/mdmail.iss) + portable zip
 #            (the MSI, cargo-wix + wix/main.wxs, is on hold: built only when vars.BUILD_MSI is "true")
 #   Linux:   AppImage (linuxdeploy) + .deb (cargo-deb)
-# then writes SHA256SUMS, the signed update manifest (<channel>.json + .sig, read by
-# src/updater.rs) and hub.txt (read by Hub, the owner's launcher: Hub's docs/COMPLIANCE.md), and
-# uploads everything to a GitHub release.
-#
-# CHANGELOG.md drives the notes: the tag's version needs a "## <version>" entry (the first job
-# fails the release without one); the entry is the release body and release-notes-<version>.md, its
-# first line is the one-line note in hub.txt. Stable tags (v1.2.0) make a normal release, which
-# is what Hub's releases/latest finds; tags with a suffix (v1.2.0-beta.1) make a pre-release, which
-# Hub never sees. Never a draft: Hub cannot see drafts. Tags are v<version>.
-#
-# Signed in-app updates (see docs/RELEASING.md):
-#   secrets.MDMAIL_UPDATE_SIGNING_KEY   base64 Ed25519 seed for the manifest
-#   vars.MDMAIL_UPDATE_PUBKEY           matching public key, built into the app
-#   vars.MDMAIL_UPDATE_FEED             public manifest URL with {channel}, usually
-#                                         https://github.com/Kaan88/mdmail/releases/latest/download/{channel}.json
-#   vars.MDMAIL_UPDATE_ASSET_BASE       optional package mirror at <base>/<tag>/<file>;
-#                                         defaults to this public release's asset URLs
-# Signed manifests expire after 180 days. The release job requires all three signing settings
-# when any is configured and verifies the required detached signatures before publishing.
-#
-# Optional release settings:
-#   vars.MDMAIL_RELEASES_URL            page "Download" opens
-#   vars.BUILD_MSI                        "true" builds the MSI too (on hold; a failing MSI never
-#                                         fails the release)
-#   secrets.WINDOWS_CERT_PFX_BASE64 / secrets.WINDOWS_CERT_PASSWORD
-#                                         Authenticode: signs mdmail.exe, the setup and the MSI
-#   secrets.GPG_PRIVATE_KEY / secrets.GPG_PASSPHRASE
-#                                         detached SHA256SUMS.asc
-# The app only checks for updates when it was built with both the feed and the public key.
+# Writes hub.txt, release notes and SHA256SUMS, then uploads them with the packages.
+# The tag needs a matching "## <version>" entry in CHANGELOG.md. Stable releases
+# become visible through releases/latest only after their draft assets are uploaded.
 name: Release
 on:
   push:
@@ -43,9 +17,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MDMAIL_UPDATE_PUBKEY: ${{ vars.MDMAIL_UPDATE_PUBKEY }}
-  MDMAIL_UPDATE_FEED: ${{ vars.MDMAIL_UPDATE_FEED }}
-  MDMAIL_RELEASES_URL: ${{ vars.MDMAIL_RELEASES_URL }}
 
 jobs:
   changelog:
@@ -66,8 +37,6 @@ jobs:
   windows:
     needs: changelog
     runs-on: windows-latest
-    env:
-      HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -90,30 +59,12 @@ jobs:
           $i = (Get-Item target\release\mdmail.exe).VersionInfo
           Write-Host "ProductVersion $($i.ProductVersion), FileVersion $($i.FileVersion)"
           if ($i.ProductVersion -ne $v -or $i.FileVersion -ne $v) { throw "mdmail.exe has no version resource, or not $v (is rc.exe on the runner?)" }
-      - name: Sign mdmail.exe (hook)
-        if: env.HAS_CERT == 'true'
-        env:
-          CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:CERT))
-          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
-          & $st.FullName sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target\release\mdmail.exe
       - name: Inno Setup installer
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
           ./tools/build-inno.ps1 -Version $v -Out dist
           if (-not $?) { exit 1 }
-      - name: Sign the installer (hook)
-        if: env.HAS_CERT == 'true'
-        env:
-          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
-          & $st.FullName sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 (Get-ChildItem dist\mdmail-Setup-*.exe).FullName
       - name: WiX 3 toolset (MSI, on hold)
         if: vars.BUILD_MSI == 'true'
         continue-on-error: true
@@ -138,15 +89,6 @@ jobs:
           $mv = cargo run --release -j 4 --example release_manifest -- msi-version $env:GITHUB_REF_NAME
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo wix --no-build --nocapture --install-version $mv --output "dist\mdmail-$v-x86_64.msi"
-      - name: Sign MSI (hook)
-        if: env.HAS_CERT == 'true' && vars.BUILD_MSI == 'true' && steps.msi.outcome == 'success'
-        continue-on-error: true
-        env:
-          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
-          & $st.FullName sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 (Get-ChildItem dist\*.msi).FullName
       - name: Portable zip
         shell: pwsh
         run: |
@@ -208,11 +150,8 @@ jobs:
     # A skipped linux job (variable not set) must not skip the release.
     if: ${{ !cancelled() && needs.changelog.result == 'success' && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
     runs-on: ubuntu-22.04
-    env:
-      HAS_GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -224,23 +163,7 @@ jobs:
           $n = & ./tools/changelog-notes.ps1 -Version $v -Out "dist/release-notes-$v.md"
           if ($LASTEXITCODE) { exit 1 }
           Get-Content "dist/release-notes-$v.md"
-      - name: Write checksums and verify signed update manifests
-        env:
-          MDMAIL_UPDATE_SIGNING_KEY: ${{ secrets.MDMAIL_UPDATE_SIGNING_KEY }}
-          ASSET_BASE: ${{ vars.MDMAIL_UPDATE_ASSET_BASE }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
-          # Public release assets are the default. Set ASSET_BASE only when using a mirror.
-          if [ -n "${ASSET_BASE}" ]; then base="${ASSET_BASE%/}/${GITHUB_REF_NAME}"
-          else base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          fi
-          notes="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
-          # The tool reopens and verifies both stable/beta signatures for a stable tag
-          # (beta only for a prerelease). Its failure stops the job before publication.
-          cargo run --release --example release_manifest -- "${GITHUB_REF_NAME}" dist "$base" "$notes"
-          cat dist/SHA256SUMS
-      - name: hub.txt (for Hub), written from the uploaded files and checked
+      - name: hub.txt (for Hub), written from the release files and checked
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
@@ -258,35 +181,32 @@ jobs:
           ./tools/verify-hub-txt.ps1 -HubTxt dist/hub.txt -Dir dist
           if ($LASTEXITCODE) { exit 1 }
           Get-Content dist/hub.txt
-      - name: Sign checksums (hook)
-        if: env.HAS_GPG == 'true'
-        env:
-          GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Write SHA256SUMS
+        shell: pwsh
         run: |
-          echo "$GPG_KEY" | gpg --batch --import
-          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --armor --detach-sign dist/SHA256SUMS
-      - name: GitHub release
+          $files = Get-ChildItem -LiteralPath dist -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name
+          $lines = @($files | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          })
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/SHA256SUMS'), ($lines -join [char]10) + [char]10)
+      - name: Upload and publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          # Hub reads releases/latest, which skips drafts and pre-releases: a stable tag is a normal
-          # release, a tag with a suffix (v1.2.0-beta.1) is a pre-release, and none is a draft.
-          # --latest moves releases/latest, so a stable tag only gets it when it is the newest stable
-          # version in the repository: an older maintenance tag (v1.2.1 after v1.3.0) would otherwise
-          # move Hub back to it. When the tag list cannot be read (ls-remote failed, newest empty),
-          # kind is still the --latest from above: the release is marked latest as before.
-          kind="--latest"
-          case "${GITHUB_REF_NAME}" in
-            *-*) kind="--prerelease" ;;
+          tag="$GITHUB_REF_NAME"
+          flags=(--latest=false)
+          case "$tag" in
+            *-*) flags+=(--prerelease) ;;
             *)
-              newest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' \
-                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1) || newest=""
-              if [ -n "$newest" ] && [ "$newest" != "${GITHUB_REF_NAME}" ]; then
-                echo "not the newest stable tag ($newest is): releases/latest stays there"
-                kind="--latest=false"
-              fi
+              refs=$(git ls-remote --tags --refs origin 'v*')
+              newest=$(awk '{sub(/^refs\/tags\//, "", $2); if ($2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) print $2}' <<< "$refs" | sort -V | tail -n 1)
+              if [ "$newest" = "$tag" ]; then flags=(--latest); fi
               ;;
           esac
-          gh release create "${GITHUB_REF_NAME}" dist/* --title "mdmail ${GITHUB_REF_NAME#v}" \
-            --notes-file "dist/release-notes-${GITHUB_REF_NAME#v}.md" $kind
+          gh release create "$tag" --verify-tag --draft dist/* --title "mdmail ${tag#v}" \
+            --notes-file "dist/release-notes-${tag#v}.md"
+          check=$(mktemp -d)
+          gh release download "$tag" --pattern hub.txt --dir "$check"
+          cmp dist/hub.txt "$check/hub.txt"
+          gh release edit "$tag" --draft=false "${flags[@]}"
