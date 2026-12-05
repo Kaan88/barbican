@@ -95,6 +95,7 @@ fn run_cases(test: &str, cases: &[&str]) {
         let setup = format!("mdmail-Setup-{version}.exe");
         std::fs::write(feed.join(&setup), PAYLOAD).unwrap();
         let requests = if matches!(case, "wrong-url" | "cap" | "beta" | "withdrawn-current" | "withdrawn-beta" | "bad-feed" | "offline") { 1 } else { 2 };
+        let offline = case == "offline";
         let server = std::thread::spawn(move || {
             for stream in listener.incoming().take(requests) {
                 let mut stream = stream.unwrap();
@@ -107,7 +108,7 @@ fn run_cases(test: &str, cases: &[&str]) {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
                 }
-                if case == "offline" {
+                if offline {
                     write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     continue;
                 }
